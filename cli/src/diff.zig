@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const core = @import("core");
 const options = @import("diff_options.zig");
 const resolve = @import("resolve.zig");
+const display = @import("display.zig");
 const input = @import("input.zig");
 const render_tree = @import("render_tree.zig");
 const render_html = @import("render_html.zig");
@@ -49,9 +50,9 @@ const help_text = usage_line ++ "\nGit merge setup: " ++ merge_setup.usage ++ "\
     \\  --json         prefablens.diff.v2 JSON ({path, diff} array in bulk mode)
     \\  --html         self-contained HTML report on stdout
     \\  --open         write the HTML report to a temp file and open it in a browser
-    \\  --project DIR  resolve GUIDs from this Unity project root;
-    \\                 Git comparisons use its containing repository;
-    \\                 the default is the repository root for Git comparisons
+    \\  --project DIR  resolve references on demand, searching Assets before packages;
+    \\                 pass the Unity project root, not its Assets directory
+    \\                 (Git comparisons default to the repository root)
     \\  --no-project   skip the default GUID scan in Git comparisons
     \\  --color        force ANSI colors when stdout is not a TTY (e.g. piping)
     \\  --no-color     disable ANSI colors (overrides TTY detection and --color)
@@ -85,41 +86,63 @@ fn openInBrowser(io: std.Io, arena: std.mem.Allocator, path: []const u8) !void {
 
 const model = core.model;
 
-/// Bytes ride along so the lazy default resolution can re-diff files whose
-/// source prefabs only become loadable once the index exists.
+/// Keep the inputs because loading a source prefab can reveal another reference.
 const NamedDiff = struct { path: ?[]const u8, before: []const u8, after: []const u8, res: model.DiffResult };
 
-/// Diff one before/after pair, satisfying needed_sources from the project
-/// index when available (nested sources raise new requests, so up to 3
-/// rounds; stop if there's no progress). Index paths are project-relative,
-/// so source reads join them with `project_root`.
-fn diffOne(
+fn expandSources(
     io: std.Io,
     arena: std.mem.Allocator,
-    before: []const u8,
-    after: []const u8,
-    idx: ?*core.json.Resolver,
-    assets: *core.Assets,
+    search: *resolve.Search,
     project_root: []const u8,
-) !model.DiffResult {
-    var res = try core.diffBytesWithAssets(arena, before, after, assets);
-    if (idx) |index| {
-        var rounds: usize = 0;
-        while (res.needed_sources.len != 0 and rounds < 3) : (rounds += 1) {
-            var progressed = false;
-            for (res.needed_sources) |ns| {
-                if (assets.contains(ns.guid)) continue;
-                const path = index.get(ns.guid) orelse continue;
+    diffs: []NamedDiff,
+) !void {
+    var assets: core.Assets = .empty;
+    var unreadable: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..3) |_| {
+        const wanted = try wantedGuids(arena, diffs, .sources);
+        if (wanted.len == 0) break;
+        try search.lookup(wanted);
+        const prev_count = assets.count();
+        for (diffs) |d| {
+            for (d.res.needed_sources) |ns| {
+                if (assets.contains(ns.guid) or unreadable.contains(ns.guid)) continue;
+                const path = search.index.get(ns.guid) orelse continue;
                 const full = try std.fs.path.join(arena, &.{ project_root, path });
-                const bytes = readFile(io, arena, full) catch continue;
+                const bytes = readFile(io, arena, full) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => {
+                        // Many instances can refer to the same missing or oversized prefab.
+                        try unreadable.put(arena, ns.guid, {});
+                        continue;
+                    },
+                };
                 try assets.put(arena, ns.guid, bytes);
-                progressed = true;
             }
-            if (!progressed) break;
-            res = try core.diffBytesWithAssets(arena, before, after, assets);
+        }
+        if (assets.count() == prev_count) break;
+        for (diffs) |*d| {
+            for (d.res.needed_sources) |ns| {
+                if (!assets.contains(ns.guid)) continue;
+                d.res = try core.diffBytesWithAssets(arena, d.before, d.after, &assets);
+                break;
+            }
         }
     }
-    return res;
+}
+
+fn prepareReports(io: std.Io, arena: std.mem.Allocator, search: ?*resolve.Search, project_root: []const u8, diffs: []NamedDiff, format: Format) !void {
+    // Expanding an instance can replace override rows or add a nested source.
+    // Don't look up names from a provisional tree that won't be rendered.
+    const expansion = if (search) |s| expandSources(io, arena, s, project_root, diffs) else {};
+    if (format != .json) for (diffs) |*d| {
+        // The same list drives both lookup and the no-project hint. JSON keeps
+        // the core's full request list, including unchanged serialized fields.
+        d.res.unresolved_guids = try display.reportGuids(arena, d.res);
+    };
+    // A default Git lookup is best-effort: even after a directory error, its
+    // fallback report must count only references that a reader can see.
+    try expansion;
+    if (search) |s| try s.lookup(try wantedGuids(arena, diffs, .references));
 }
 
 /// Looks up an environment variable, treating a set-but-empty value the same as unset.
@@ -151,9 +174,6 @@ fn collectFileDiffs(
     io: std.Io,
     arena: std.mem.Allocator,
     f: @FieldType(Target, "files"),
-    resolver: ?*core.json.Resolver,
-    assets: *core.Assets,
-    project_root: []const u8,
     stderr: *std.Io.Writer,
 ) !Collected {
     const before = readFile(io, arena, f.before) catch {
@@ -164,7 +184,7 @@ fn collectFileDiffs(
         try stderr.print("error: cannot read file '{s}'\n", .{f.after});
         return .{ .exit = 1 };
     };
-    const res = diffOne(io, arena, before, after, resolver, assets, project_root) catch |err| return .{ .exit = try diffError(stderr, err) };
+    const res = core.diffBytes(arena, before, after) catch |err| return .{ .exit = try diffError(stderr, err) };
     var diffs: std.ArrayList(NamedDiff) = .empty;
     try diffs.append(arena, .{ .path = null, .before = before, .after = after, .res = res });
     return .{ .diffs = diffs.items };
@@ -178,10 +198,7 @@ fn collectGitDiffs(
     arena: std.mem.Allocator,
     g: @FieldType(Target, "git"),
     format: Format,
-    resolver: ?*core.json.Resolver,
-    assets: *core.Assets,
     repo_dir: []const u8,
-    project_root: []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 ) !Collected {
@@ -216,7 +233,7 @@ fn collectGitDiffs(
         // are binary regardless of Force Text and would render as an
         // empty diff. An explicit path operand is never second-guessed.
         if (g.path == null and !core.isUnityYaml(before) and !core.isUnityYaml(after)) continue;
-        const res = diffOne(io, arena, before, after, resolver, assets, project_root) catch |err| return .{ .exit = try diffError(stderr, err) };
+        const res = core.diffBytes(arena, before, after) catch |err| return .{ .exit = try diffError(stderr, err) };
         // Single explicit path keeps the headerless single-file output.
         try diffs.append(arena, .{ .path = if (g.path != null) null else p, .before = before, .after = after, .res = res });
     }
@@ -334,44 +351,39 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, stdou
         .files => start_dir,
     };
     const project_root = opt.project_root orelse repo_dir;
-    var resolver_ptr: ?*core.json.Resolver = null;
-    var idx: core.json.Resolver = undefined;
+    var search: ?resolve.Search = null;
+    defer if (search) |*s| s.deinit();
+    // Even a diff without references must reject an invalid explicit root. Do not walk it yet.
     if (opt.project_root) |proj| {
-        idx = resolve.buildIndex(io, arena, proj) catch {
+        search = resolve.Search.init(io, arena, proj, .explicit) catch {
             try stderr.print("error: cannot read project directory '{s}'\n", .{proj});
             return 1;
         };
-        resolver_ptr = &idx;
     }
-    var assets: core.Assets = .empty;
 
-    // Collect (path, before, after) triples for every diff target.
     const collected = switch (opt.target) {
-        .files => |f| try collectFileDiffs(io, arena, f, resolver_ptr, &assets, project_root, stderr),
-        .git => |g| try collectGitDiffs(io, arena, g, opt.format, resolver_ptr, &assets, repo_dir, project_root, stdout, stderr),
+        .files => |f| try collectFileDiffs(io, arena, f, stderr),
+        .git => |g| try collectGitDiffs(io, arena, g, opt.format, repo_dir, stdout, stderr),
     };
     const diffs = switch (collected) {
         .diffs => |d| d,
         .exit => |code| return code,
     };
 
-    // Without --project or --no-project, Git mode scans the repository only when the diff contains unresolved references.
-    // Built-in references need no .meta lookup, so they neither trigger a scan nor delay its early exit.
-    // A failed or empty scan keeps unresolved output and the --project hint.
-    if (resolver_ptr == null and !opt.no_project and opt.target == .git) {
-        const wanted = try wantedGuids(arena, diffs);
-        if (wanted.len != 0) scan: {
-            const built = resolve.buildIndexFor(io, arena, repo_dir, wanted) catch break :scan;
-            if (built.count() == 0) break :scan;
-            idx = built;
-            resolver_ptr = &idx;
-            // Source prefabs only became loadable with the index in hand:
-            // re-diff just the files still asking for them.
-            for (diffs) |*d| {
-                if (d.res.needed_sources.len == 0) continue;
-                d.res = diffOne(io, arena, d.before, d.after, resolver_ptr, &assets, repo_dir) catch d.res;
-            }
-        }
+    if (!opt.no_project and search == null and opt.target == .git)
+        search = resolve.Search.init(io, arena, repo_dir, .git_default) catch null;
+    prepareReports(io, arena, if (search) |*s| s else null, project_root, diffs, opt.format) catch |err| switch (err) {
+        error.NestingTooDeep => return diffError(stderr, err),
+        error.OutOfMemory, error.Canceled => return err,
+        else => if (opt.project_root != null) {
+            try stderr.print("error: cannot read project directory '{s}'\n", .{project_root});
+            return 1;
+        },
+    };
+    // An explicit root has always included `resolved` in JSON, even when the map is empty.
+    var resolver_ptr: ?*resolve.Index = null;
+    if (search) |*s| {
+        if (opt.project_root != null or s.index.count() != 0) resolver_ptr = &s.index;
     }
 
     switch (opt.format) {
@@ -384,26 +396,18 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, stdou
     return 0;
 }
 
-/// guids the default scan should look for: every unresolved reference and
-/// needed source across `diffs`, deduplicated, minus built-ins (those resolve
-/// by name and never correspond to a .meta, so waiting on them would defeat
-/// the scan's early exit).
-fn wantedGuids(arena: std.mem.Allocator, diffs: []const NamedDiff) ![]const []const u8 {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var wanted: std.ArrayList([]const u8) = .empty;
-    for (diffs) |d| {
-        for (d.res.unresolved_guids) |g| {
-            if (builtin_refs.isBuiltinGuid(g)) continue;
-            const gop = try seen.getOrPut(arena, g);
-            if (!gop.found_existing) try wanted.append(arena, g);
-        }
-        for (d.res.needed_sources) |ns| {
-            if (builtin_refs.isBuiltinGuid(ns.guid)) continue;
-            const gop = try seen.getOrPut(arena, ns.guid);
-            if (!gop.found_existing) try wanted.append(arena, ns.guid);
-        }
-    }
-    return wanted.items;
+/// Built-ins resolve by name and never correspond to .meta files on disk.
+fn wantedGuids(arena: std.mem.Allocator, diffs: []const NamedDiff, scope: enum { sources, references }) ![]const []const u8 {
+    var wanted: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (diffs) |d| switch (scope) {
+        .references => for (d.res.unresolved_guids) |g| {
+            if (!builtin_refs.isBuiltinGuid(g)) try wanted.put(arena, g, {});
+        },
+        .sources => for (d.res.needed_sources) |ns| {
+            if (!builtin_refs.isBuiltinGuid(ns.guid)) try wanted.put(arena, ns.guid, {});
+        },
+    };
+    return wanted.keys();
 }
 
 /// Maps anticipated diff failures to the one-line stderr contract and exit

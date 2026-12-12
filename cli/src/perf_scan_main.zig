@@ -28,16 +28,21 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const t0 = std.Io.Clock.Timestamp.now(io, .boot);
-    var index = try resolve.buildIndexFor(io, arena, scratch, &.{"guid-that-never-appears"});
+    const count = count: {
+        var search = try resolve.Search.init(io, arena, scratch, .git_default);
+        defer search.deinit();
+        try search.lookup(&.{"guid-that-never-appears"});
+        break :count search.index.count();
+    };
     const t1 = std.Io.Clock.Timestamp.now(io, .boot);
     const ms: u64 = @intCast(@divTrunc(t0.durationTo(t1).raw.toNanoseconds(), std.time.ns_per_ms));
     cwd.deleteTree(io, scratch) catch {};
 
     var buf: [128]u8 = undefined;
-    const msg = try std.fmt.bufPrint(&buf, "perf: {d} .meta scanned in {d} ms (ceiling {d} ms)\n", .{ index.count(), ms, ci_ceiling_ms });
+    const msg = try std.fmt.bufPrint(&buf, "perf: {d} .meta scanned in {d} ms (ceiling {d} ms)\n", .{ count, ms, ci_ceiling_ms });
     try std.Io.File.stdout().writeStreamingAll(io, msg);
 
-    if (index.count() != meta_files) {
+    if (count != meta_files) {
         try std.Io.File.stdout().writeStreamingAll(io, "SCAN LOST FILES\n");
         std.process.exit(1);
     }

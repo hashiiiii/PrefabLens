@@ -51,6 +51,46 @@ pub fn refDisplay(r: model.Ref, resolved: ?*const core.json.Resolver) RefDisplay
     return .{ .file_id = r.file_id };
 }
 
+/// The tree and HTML reports show only the pruned tree. In particular, an
+/// unchanged script elsewhere on the same GameObject never gets a heading.
+pub fn reportGuids(arena: std.mem.Allocator, res: model.DiffResult) ![][]const u8 {
+    var refs: ReportRefs = .{ .arena = arena };
+    for (res.roots) |o| try refs.object(o);
+    for (res.loose) |c| try refs.component(c);
+    return refs.guids.keys();
+}
+
+const ReportRefs = struct {
+    arena: std.mem.Allocator,
+    guids: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn add(self: *ReportRefs, guid: ?[]const u8) !void {
+        if (guid) |g| try self.guids.put(self.arena, g, {});
+    }
+
+    fn object(self: *ReportRefs, o: model.ObjectDiff) std.mem.Allocator.Error!void {
+        if (o.kind == .prefab_instance) try self.add(o.source_guid);
+        for (o.overrides) |ov| try self.field(ov.status, ov.before, ov.after);
+        for (o.components) |c| try self.component(c);
+        for (o.children) |child| try self.object(child);
+    }
+
+    fn component(self: *ReportRefs, c: model.ComponentDiff) !void {
+        try self.add(c.script_guid);
+        for (c.fields) |f| try self.field(f.status, f.before, f.after);
+    }
+
+    fn field(self: *ReportRefs, status: model.Status, before: ?*const model.Node, after: ?*const model.Node) !void {
+        // Composite values render as placeholders, not as their nested references.
+        if (status == .removed or status == .modified) {
+            if (model.Node.asRef(before)) |r| try self.add(r.guid);
+        }
+        if (status == .added or status == .modified) {
+            if (model.Node.asRef(after)) |r| try self.add(r.guid);
+        }
+    }
+};
+
 /// Iterator over the consecutive same-group runs of an override list; each
 /// run renders as one card. The single place that derives group boundaries
 /// from `.group`, relying on the core invariant that same-group rows are

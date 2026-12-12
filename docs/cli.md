@@ -72,15 +72,16 @@ If the report is written but the browser cannot open, the CLI prints a warning a
 
 ### GUID resolution
 
-Unity references contain `fileID`, `guid`, and `type`. The CLI resolves GUID values as follows:
+Pass the Unity project root, not its `Assets/` directory: `prefablens --project Game --open before.prefab after.prefab`.
+The CLI computes the diff first. Tree and HTML reports (including `--open`) look up only the source prefabs needed to expand the diff and the references the report displays. For example, moving a UI button does not look up its unchanged script. Changing the button's `Interactable` property does, because the report shows the script path on the component heading. If there is nothing to look up, the CLI reads no `.meta` files. Built-in engine references do not trigger a search.
 
-- `--project DIR` scans `.meta` files under `DIR` before diffing.
-- In Git mode, the default scans `Assets/` and `Packages/` under the repository root only when a diff has unresolved references.  
-  Built-in engine references resolve by name and do not trigger a scan.
-- `--no-project` disables that default scan.
+JSON keeps the full GUID list for consumers: `--json --project` still resolves references from unchanged components and fields in the compared files, even when they do not appear in the diff tree.
 
-A failed or empty default scan leaves references unresolved.  
-Tree and HTML output show them as `guid:<hex>`; JSON lists them in `unresolvedGuids`.
+With `--project`, the CLI searches `Assets/` first. For GUIDs it still needs, it searches `Packages/`, then active packages it can identify in `Library/PackageCache/`. It checks the package lock and Unity's local package metadata instead of searching every cached version. For example, if a Unity 6 project's package resolution record is missing or points to a different project, the CLI leaves its cached references unresolved. It does not walk the rest of `Library/` or the Git object database.
+
+Paths are relative to the project root. If loading a source prefab reveals another reference, the CLI reuses the work it has already done. It does not save an index between commands: a missing GUID can still require reading every eligible `.meta` file.
+
+Without `--project`, a direct two-file comparison does not search at all. A Git comparison searches only `Assets/` and `Packages/` under the repository root; `--no-project` disables that search. Tree and HTML reports show an unresolved reference value as `guid:<hex>` and suggest `--project` only for references in the report. In JSON, `unresolvedGuids` lists the requests and `resolved` contains only the paths found for that diff.
 
 ### Errors and limits
 
@@ -437,7 +438,7 @@ Dependencies point from `cli/` to `core/`; `core/` does not import `cli/`.
 |---|---|
 | `core/src/` | Parsing, diff models, merge models, validation, JSON, and WebAssembly exports |
 | `cli/src/main.zig`, `command.zig`, `diff_options.zig` | Process entry, command dispatch, option parsing, and operand parsing |
-| `cli/src/diff.zig`, `input.zig`, `resolve.zig` | Diff collection, Git operations, file reads, and GUID indexing |
+| `cli/src/diff.zig`, `input.zig`, `resolve.zig`, `package_cache.zig` | Diff collection, Git operations, GUID lookup, and package selection |
 | `cli/src/render_tree.zig`, `render_html.zig`, `display.zig` | Tree, HTML, and ANSI output |
 | `cli/src/merge_*.zig`, `mergetool*.zig`, `keymap.zig` | Git merge integration and interactive resolution |
 | `cli/src/testing/` and `cli/src/*_test_main.zig` | Shared integration helpers and CLI test entry points |
@@ -449,3 +450,13 @@ Keep Unity path classification aligned with `extension/src/domain/unity/fn/is-un
 The Editor consumes CLI JSON, and the extension consumes the same core contract through WebAssembly.  
 Update those consumers and the contract documentation when `prefablens.diff.v2` changes.  
 For contributor build and test instructions, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+The [project lookup benchmark](../e2e/project_scan_benchmark.py) compares two CLI builds on the same generated project. It runs separately from CI: the default dataset contains one million `.meta` files plus their assets. It measures a diff without external references, an asset hit, a package hit, and a missing reference that requires a full search.
+
+To compare the HTML lookup behavior, supply Unity's `com.unity.ugui` 2.0.0 package at preparation time. The benchmark copies its Button script and metadata into an active package cache. It times a position change with the script unchanged and a change to the button's `Interactable` property. It compares both builds' HTML without launching a browser.
+
+```sh
+python3 e2e/project_scan_benchmark.py prepare "$BENCH" --ugui-package "$UGUI"
+python3 e2e/project_scan_benchmark.py measure "$BENCH" previous "$OLD" --against candidate "$NEW" --cases button-position button-interactable
+python3 e2e/project_scan_benchmark.py compare "$BENCH" previous candidate
+```

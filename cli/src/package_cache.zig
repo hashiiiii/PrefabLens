@@ -19,7 +19,7 @@ const Manifest = struct { name: []const u8, version: []const u8, _fingerprint: ?
 const Source = enum { registry, builtin, git, @"local-tarball" };
 const Candidate = struct { leaf: []const u8, version: ?[]const u8, fingerprint: ?[]const u8 = null };
 
-/// Returns project-relative roots in lock order. Paths and scratch storage belong to `arena`.
+/// Returns active cache roots with uGUI first and the rest in lock order.
 pub fn roots(io: Io, arena: Allocator, project: Io.Dir) ![]const []const u8 {
     return select(io, arena, project) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
@@ -64,7 +64,13 @@ fn select(io: Io, arena: Allocator, project: Io.Dir) ![]const []const u8 {
         if (!std.mem.eql(u8, name, manifest.name)) continue;
         if (candidate.version) |version| if (!std.mem.eql(u8, version, manifest.version)) continue;
         if (candidate.fingerprint) |fp| if (!std.mem.eql(u8, fp, manifest._fingerprint orelse continue)) continue;
-        try result.append(arena, try path.join(arena, &.{ "Library", "PackageCache", candidate.leaf }));
+        const root = try path.join(arena, &.{ "Library", "PackageCache", candidate.leaf });
+        // UI reports often need Image or Button. In lock order, both come after large rendering packages.
+        if (std.mem.eql(u8, name, "com.unity.ugui")) {
+            try result.insert(arena, 0, root);
+        } else {
+            try result.append(arena, root);
+        }
     }
     return result.items;
 }
@@ -251,7 +257,8 @@ test "a versioned cache includes locked transitive packages but excludes stale a
         \\{"dependencies":{
         \\  "com.example.direct":{"source":"registry","version":"2.0.0","depth":0,"dependencies":{"com.example.indirect":"1.0.0"}},
         \\  "com.example.indirect":{"source":"registry","version":"1.0.0","depth":1},
-        \\  "com.example.missing":{"source":"registry","version":"3.0.0","depth":0}
+        \\  "com.example.missing":{"source":"registry","version":"3.0.0","depth":0},
+        \\  "com.unity.ugui":{"source":"registry","version":"1.0.0","depth":0}
         \\}}
     );
     try writeTestFile(tmp.dir, "Library/PackageCache/com.example.direct@2.0.0/package.json",
@@ -267,10 +274,15 @@ test "a versioned cache includes locked transitive packages but excludes stale a
         \\{"name":"com.example.missing","version":"2.0.0"}
     );
 
+    // Only uGUI moves ahead of the dependencies that precede it in the lock.
+    try writeTestFile(tmp.dir, "Library/PackageCache/com.unity.ugui@1.0.0/package.json",
+        \\{"name":"com.unity.ugui","version":"1.0.0"}
+    );
     const selected = try roots(io, arena, tmp.dir);
-    try std.testing.expectEqual(2, selected.len);
-    try std.testing.expectEqualStrings(try path.join(arena, &.{ "Library", "PackageCache", "com.example.direct@2.0.0" }), selected[0]);
-    try std.testing.expectEqualStrings(try path.join(arena, &.{ "Library", "PackageCache", "com.example.indirect@1.0.0" }), selected[1]);
+    try std.testing.expectEqual(3, selected.len);
+    try std.testing.expectEqualStrings(try path.join(arena, &.{ "Library", "PackageCache", "com.unity.ugui@1.0.0" }), selected[0]);
+    try std.testing.expectEqualStrings(try path.join(arena, &.{ "Library", "PackageCache", "com.example.direct@2.0.0" }), selected[1]);
+    try std.testing.expectEqualStrings(try path.join(arena, &.{ "Library", "PackageCache", "com.example.indirect@1.0.0" }), selected[2]);
 }
 
 test "an upgraded project without a resolution cannot reuse its old versioned cache" {

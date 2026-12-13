@@ -77,7 +77,7 @@ The CLI computes the diff first. Tree and HTML reports (including `--open`) look
 
 JSON keeps the full GUID list for consumers: `--json --project` still resolves references from unchanged components and fields in the compared files, even when they do not appear in the diff tree.
 
-With `--project`, the CLI searches `Assets/` first. For GUIDs it still needs, it searches `Packages/`, then active packages it can identify in `Library/PackageCache/`. It checks the package lock and Unity's local package metadata instead of searching every cached version. For example, if a Unity 6 project's package resolution record is missing or points to a different project, the CLI leaves its cached references unresolved. It does not walk the rest of `Library/` or the Git object database.
+With `--project`, the CLI searches `Assets/` first. For GUIDs it still needs, it searches `Packages/`, then active packages it can identify in `Library/PackageCache/`. Within that cache, it searches `com.unity.ugui` first, then the remaining active packages in lock file order. It checks the package lock and Unity's local package metadata instead of searching every cached version. For example, if a Unity 6 project's package resolution record is missing or points to a different project, the CLI leaves its cached references unresolved. It does not walk the rest of `Library/` or the Git object database.
 
 Paths are relative to the project root. If loading a source prefab reveals another reference, the CLI reuses the work it has already done. It does not save an index between commands: a missing GUID can still require reading every eligible `.meta` file.
 

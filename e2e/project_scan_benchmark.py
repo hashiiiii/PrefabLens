@@ -158,8 +158,8 @@ def prepare_button(root, package):
     (project / UGUI_ROOT / "package.json").write_bytes(manifest)
 
     # The local resolution record selects the project cache, not the editor
-    # installation. Put uGUI after the other active package so a lucky hit in
-    # the first cache directory cannot make the visible lookup appear cheaper.
+    # installation. Keep uGUI last in the lock so the Button case measures
+    # whether the CLI can skip the other active package.
     for filename, entry in (("manifest.json", "2.0.0"), ("packages-lock.json", {
             "version": "2.0.0", "depth": 0, "source": "builtin", "dependencies": info["dependencies"]})):
         path = project / "Packages" / filename

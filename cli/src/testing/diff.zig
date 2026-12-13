@@ -590,3 +590,136 @@ test "run: nested --project keeps GUID resolution and source loading relative to
     try testing.expectEqualStrings("", tree_err.toArrayList().items);
     try testing.expect(std.mem.indexOf(u8, tree.toArrayList().items, "Scale: (1, 2, 1)") != null);
 }
+
+fn reportOutput(arena: std.mem.Allocator, args: []const []const u8) ![]const u8 {
+    var out = std.Io.Writer.Allocating.init(arena);
+    var err = std.Io.Writer.Allocating.init(arena);
+    const code = try run(testing.io, arena, args, &out.writer, &err.writer, false, null);
+    try testing.expectEqualStrings("", err.toArrayList().items);
+    try testing.expectEqual(@as(u8, 0), code);
+    return out.toArrayList().items;
+}
+
+test "run: reports resolve the changed component and both field values; JSON also resolves the unchanged script" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "Assets");
+    try tmp.dir.createDirPath(io, "Packages/com.example.layout");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Tooltip.cs", .data = "public class Tooltip : UnityEngine.MonoBehaviour { public UnityEngine.TextAsset message; }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Tooltip.cs.meta", .data = "guid: 11111111111111111111111111111111\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Short.txt", .data = "Save" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Short.txt.meta", .data = "guid: 22222222222222222222222222222222\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Long.txt", .data = "Save changes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Long.txt.meta", .data = "guid: 33333333333333333333333333333333\n" });
+    // The package comes after Assets, so looking up the visible paths cannot resolve Layout by chance.
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/com.example.layout/package.json", .data = "{\"name\":\"com.example.layout\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/com.example.layout/Layout.cs", .data = "public class Layout : UnityEngine.MonoBehaviour {}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/com.example.layout/Layout.cs.meta", .data = "guid: 44444444444444444444444444444444\n" });
+    const sign =
+        \\--- !u!1 &1
+        \\GameObject:
+        \\  m_Name: Sign
+        \\  m_Component:
+        \\  - component: {fileID: 114}
+        \\  - component: {fileID: 115}
+        \\--- !u!114 &114
+        \\MonoBehaviour:
+        \\  m_GameObject: {fileID: 1}
+        \\  m_Script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}
+        \\--- !u!114 &115
+        \\MonoBehaviour:
+        \\  m_GameObject: {fileID: 1}
+        \\  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "before.prefab", .data = sign ++ "\n  message: {fileID: 4900000, guid: 22222222222222222222222222222222, type: 3}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "after.prefab", .data = sign ++ "\n  message: {fileID: 4900000, guid: 33333333333333333333333333333333, type: 3}\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const before = try tmp.dir.realPathFileAlloc(io, "before.prefab", arena);
+    const after = try tmp.dir.realPathFileAlloc(io, "after.prefab", arena);
+    const assets = "Assets" ++ std.fs.path.sep_str;
+    for ([_][]const u8{ "--html", "--no-color" }) |format| {
+        const report = try reportOutput(arena, &.{ format, "--project", root, before, after });
+        try testing.expect(std.mem.indexOf(u8, report, "‹Script: " ++ assets ++ "Tooltip.cs›") != null);
+        const old = std.mem.indexOf(u8, report, assets ++ "Short.txt") orelse return error.MissingBeforePath;
+        try testing.expect(std.mem.indexOf(u8, report[old..], assets ++ "Long.txt") != null);
+        try testing.expect(std.mem.indexOf(u8, report, "Layout.cs") == null);
+
+        // The hint counts the script badge and both sides of Message, not the unchanged component.
+        const plain = try reportOutput(arena, &.{ format, "--no-project", before, after });
+        try testing.expect(std.mem.indexOf(u8, plain, "3 unresolved guid reference(s)") != null);
+    }
+    const json = try reportOutput(arena, &.{ "--json", "--project", root, before, after });
+    const result = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{})).object;
+    try testing.expectEqual(4, result.get("unresolvedGuids").?.array.items.len);
+    const resolved = result.get("resolved").?.object;
+    try testing.expectEqual(4, resolved.count());
+    const layout = resolved.get("44444444444444444444444444444444") orelse return error.MissingUnchangedScript;
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ "Packages", "com.example.layout", "Layout.cs" }), layout.string);
+}
+
+test "run: expanding a project prefab resolves new package sources and their field references" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "Assets");
+    try tmp.dir.createDirPath(io, "Packages/com.example.parts/Runtime");
+    const cache_dir = "Library/PackageCache/com.example.reader@1.0.0";
+    try tmp.dir.createDirPath(io, cache_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "before.prefab", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "after.prefab", .data =
+        \\--- !u!1001 &1001
+        \\PrefabInstance:
+        \\  m_SourcePrefab: {fileID: 100100000, guid: 11111111111111111111111111111111, type: 3}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Outer.prefab.meta", .data = "guid: 11111111111111111111111111111111\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Outer.prefab", .data =
+        \\--- !u!1001 &100
+        \\PrefabInstance:
+        \\  m_SourcePrefab: {fileID: 100100000, guid: 22222222222222222222222222222222, type: 3}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/com.example.parts/Runtime/Inner.prefab.meta", .data = "guid: 22222222222222222222222222222222\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/com.example.parts/Runtime/Inner.prefab", .data =
+        \\--- !u!1 &1
+        \\GameObject:
+        \\  m_Name: Inner
+        \\  m_Component:
+        \\  - component: {fileID: 114}
+        \\--- !u!114 &114
+        \\MonoBehaviour:
+        \\  m_GameObject: {fileID: 1}
+        \\  m_Script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}
+        \\  m_Target: {fileID: 4900000, guid: 33333333333333333333333333333333, type: 3}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Data.txt", .data = "example" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Assets/Data.txt.meta", .data = "guid: 33333333333333333333333333333333\n" });
+    // The script is outside both source search paths. Its name needs a lookup after Inner expands.
+    try tmp.dir.writeFile(io, .{ .sub_path = "Packages/packages-lock.json", .data = "{\"dependencies\":{\"com.example.reader\":{\"source\":\"registry\",\"version\":\"1.0.0\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = cache_dir ++ "/package.json", .data = "{\"name\":\"com.example.reader\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = cache_dir ++ "/Reader.cs", .data = "public class Reader : UnityEngine.MonoBehaviour { public UnityEngine.TextAsset m_Target; }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = cache_dir ++ "/Reader.cs.meta", .data = "guid: 44444444444444444444444444444444\n" });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const before = try tmp.dir.realPathFileAlloc(io, "before.prefab", arena);
+    const after = try tmp.dir.realPathFileAlloc(io, "after.prefab", arena);
+    const json = try reportOutput(arena, &.{ "--project", root, "--json", before, after });
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
+    // The input names only Outer. Both Inner and Data become visible in later expansion rounds.
+    try testing.expect(!parsed.value.object.contains("neededSources"));
+    const resolved = parsed.value.object.get("resolved").?.object;
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ "Packages", "com.example.parts", "Runtime", "Inner.prefab" }), resolved.get("22222222222222222222222222222222").?.string);
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ "Assets", "Data.txt" }), resolved.get("33333333333333333333333333333333").?.string);
+
+    // The variant hides Inner's own row, but the report still needs its component and field value.
+    const html = try reportOutput(arena, &.{ "--html", "--project", root, before, after });
+    try testing.expect(std.mem.indexOf(u8, html, "‹Prefab: Assets" ++ std.fs.path.sep_str ++ "Outer.prefab›") != null);
+    const reader_path = try std.fs.path.join(arena, &.{ "Library", "PackageCache", "com.example.reader@1.0.0", "Reader.cs" });
+    try testing.expect(std.mem.indexOf(u8, html, reader_path) != null);
+    try testing.expect(std.mem.indexOf(u8, html, "Assets" ++ std.fs.path.sep_str ++ "Data.txt") != null);
+}

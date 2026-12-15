@@ -3,6 +3,6 @@ zig = '0.17.0'
 zls = '0.17.0'
 # Build scripts and Wrangler need the Node.js certificate revocation fix.
 node = '26.15.0'
-pnpm = '12.25.1'
+pnpm = '12.28.0'
 dotnet = '10'
 'pipx:bump-my-version' = '1.8.7'

@@ -43,35 +43,38 @@ fn goFieldsToOverrides(arena: std.mem.Allocator, fields: []const model.FieldDiff
 
 pub fn build(arena: std.mem.Allocator, fd: diffmod.FlatDiff) !model.DiffResult {
     var idx = Index{
-        .diff_by_id = std.AutoHashMap(i64, diffmod.DocDiff).init(arena),
         .doc_by_id = std.AutoHashMap(i64, *model.Document).init(arena),
     };
     // Arena allocations retain old tables until the diff ends. Reserving known
     // document counts avoids copying and rehashing those tables as they grow.
-    try idx.diff_by_id.ensureTotalCapacity(@intCast(fd.docs.len));
     try idx.doc_by_id.ensureTotalCapacity(@intCast(@max(fd.before.len, fd.after.len)));
-    for (fd.docs) |d| try idx.diff_by_id.put(d.component.file_id, d);
     // Structural-resolution docs: after preferred, removed objects fall back to before.
     for (fd.before) |*d| try idx.doc_by_id.put(d.file_id, d);
     for (fd.after) |*d| try idx.doc_by_id.put(d.file_id, d); // overwrite makes after win
 
-    // Sort documents into: GameObject, PrefabInstance, their owned components, and loose.
+    // A component may precede its owner. Index only the documents that can
+    // become tree nodes and group changed components directly with their owners.
+    const Owner = struct {
+        diff: *const diffmod.DocDiff,
+        components: std.ArrayList(ComponentDiff) = .empty,
+    };
+    var owners = std.AutoHashMap(i64, Owner).init(arena);
     var go_ids: std.ArrayList(i64) = .empty;
     var pi_ids: std.ArrayList(i64) = .empty;
-    // Components grouped by the id of their owning GameObject/PrefabInstance
-    var comps_by_owner = std.AutoHashMap(i64, std.ArrayList(ComponentDiff)).init(arena);
-    var loose: std.ArrayList(ComponentDiff) = .empty;
+    for (fd.docs) |*document| {
+        const d = document.component;
+        switch (d.class_id) {
+            1 => try go_ids.append(arena, d.file_id),
+            1001 => try pi_ids.append(arena, d.file_id),
+            else => continue,
+        }
+        try owners.put(d.file_id, .{ .diff = document });
+    }
 
+    var loose: std.ArrayList(ComponentDiff) = .empty;
     for (fd.docs) |document| {
         const d = document.component;
-        if (d.class_id == 1) {
-            try go_ids.append(arena, d.file_id);
-            continue;
-        }
-        if (d.class_id == 1001) {
-            try pi_ids.append(arena, d.file_id);
-            continue;
-        }
+        if (d.status == .unchanged or d.class_id == 1 or d.class_id == 1001) continue;
         const owner = blk: {
             const doc = idx.structuralDoc(d.file_id) orelse break :blk null;
             const go_id = tree_chain.gameObjectIdOfComponent(doc) orelse break :blk null;
@@ -84,18 +87,13 @@ pub fn build(arena: std.mem.Allocator, fd: diffmod.FlatDiff) !model.DiffResult {
                 const pi_id = tree_chain.refFileId(go_doc.body.get("m_PrefabInstance")) orelse break :blk null;
                 break :inner tree_chain.resolveInstanceChain(&idx, pi_id) orelse break :blk null;
             } else go_id;
-            // A stripped doc is excluded from fd.docs and does not become a node.
-            // Only a materializing owner can take on the component.
-            break :blk if (idx.diff_by_id.contains(owner_id)) owner_id else null;
+            break :blk owners.getPtr(owner_id);
         };
-        if (owner) |owner_id| {
-            const gop = try comps_by_owner.getOrPut(owner_id);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            // Collapse unchanged components that have no fields.
-            if (d.status != .unchanged) try gop.value_ptr.append(arena, d);
+        if (owner) |node| {
+            try node.components.append(arena, d);
         } else {
             // No owning GameObject/PrefabInstance -> loose (ScriptableObject etc.).
-            if (d.status != .unchanged) try loose.append(arena, d);
+            try loose.append(arena, d);
         }
     }
 
@@ -103,29 +101,27 @@ pub fn build(arena: std.mem.Allocator, fd: diffmod.FlatDiff) !model.DiffResult {
     var obj_by_id = std.AutoHashMap(i64, ObjectDiff).init(arena);
     try obj_by_id.ensureTotalCapacity(@intCast(go_ids.items.len + pi_ids.items.len));
     for (go_ids.items) |go_id| {
-        const gd = idx.diff_by_id.get(go_id).?;
-        const comps: []ComponentDiff = if (comps_by_owner.get(go_id)) |list| list.items else &.{};
+        const owner = owners.getPtr(go_id).?;
         try obj_by_id.put(go_id, .{
             .file_id = go_id,
             .name = goName(&idx, go_id),
-            .status = gd.component.status,
-            .overrides = try goFieldsToOverrides(arena, gd.component.fields),
-            .components = comps,
+            .status = owner.diff.component.status,
+            .overrides = try goFieldsToOverrides(arena, owner.diff.component.fields),
+            .components = owner.components.items,
             .children = &.{},
         });
     }
     for (pi_ids.items) |pi_id| {
-        const dd = idx.diff_by_id.get(pi_id).?;
+        const owner = owners.getPtr(pi_id).?;
         const doc = idx.structuralDoc(pi_id);
-        const comps: []ComponentDiff = if (comps_by_owner.get(pi_id)) |list| list.items else &.{};
         try obj_by_id.put(pi_id, .{
             .kind = .prefab_instance,
             .file_id = pi_id,
             .name = instanceName(&idx, pi_id),
             .source_guid = if (doc) |value| prefab.sourceGuid(value) else null,
-            .status = dd.component.status,
-            .overrides = dd.overrides,
-            .components = comps,
+            .status = owner.diff.component.status,
+            .overrides = owner.diff.overrides,
+            .components = owner.components.items,
             .children = &.{},
         });
     }

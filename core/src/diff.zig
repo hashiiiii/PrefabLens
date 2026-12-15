@@ -408,14 +408,14 @@ fn editorClassName(doc: *const model.Document) ?[]const u8 {
 
 // Drop Inspector-hidden entries from the raw field diff and replace path with the display name.
 fn presentFields(arena: std.mem.Allocator, raw: []FieldDiff) ![]FieldDiff {
-    var kept: std.ArrayList(FieldDiff) = .empty;
+    var kept: usize = 0;
     for (raw) |f| {
         if (inspector.isHidden(f.path)) continue;
-        var out = f;
-        out.path = try inspector.displayPath(arena, f.path);
-        try kept.append(arena, out);
+        raw[kept] = f;
+        raw[kept].path = try inspector.displayPath(arena, f.path);
+        kept += 1;
     }
-    return kept.toOwnedSlice(arena);
+    return raw[0..kept];
 }
 
 fn resolvedTypeName(doc: *const model.Document) []const u8 {
@@ -432,7 +432,8 @@ pub fn compute(arena: std.mem.Allocator, before_src: []const u8, after_src: []co
 
 // Diff an already-parsed document list (instantiate feeds in mutated docs).
 pub fn computeParsed(arena: std.mem.Allocator, before: []model.Document, after: []model.Document) !FlatDiff {
-    var docs: std.ArrayList(DocDiff) = .empty;
+    // Most fileIDs survive an edit. The arena retains each old buffer if the list grows.
+    var docs = try std.ArrayList(DocDiff).initCapacity(arena, @max(before.len, after.len));
     // The array hash map preserves first-insertion order, so unresolvedGuids
     // serializes deterministically in reference order.
     var guids: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -505,15 +506,15 @@ fn diffNode(
     a: *const Node,
     b: *const Node,
 ) std.mem.Allocator.Error!void {
-    if (try diffDictionary(arena, out, prefix, a, b)) return;
-    // Recurse if the same kind.
-    if (a.* == .map and b.* == .map) {
-        try diffMap(arena, out, prefix, a.map, b.map);
-        return;
-    }
-    if (a.* == .seq and b.* == .seq) {
-        try diffSeq(arena, out, prefix, a.seq, b.seq);
-        return;
+    const both_maps = a.* == .map and b.* == .map;
+    const both_seqs = a.* == .seq and b.* == .seq;
+    if (both_maps or both_seqs) {
+        // Visibility depends only on the first segment. Hidden collections still
+        // participate in GUID and hierarchy resolution, but need no field paths.
+        if (prefix.len != 0 and inspector.isHidden(prefix)) return;
+        if (try diffDictionary(arena, out, prefix, a, b)) return;
+        if (both_maps) return diffMap(arena, out, prefix, a.map, b.map);
+        return diffSeq(arena, out, prefix, a.seq, b.seq);
     }
     // Leaf (scalar/ref) or a change of kind.
     if (!Node.eql(a, b)) {
@@ -575,7 +576,7 @@ fn diffDictionary(
     a: *const Node,
     b: *const Node,
 ) std.mem.Allocator.Error!bool {
-    switch (dictionary.detect(a, b, a)) {
+    switch (dictionary.detect(a, b, null)) {
         .none, .malformed => return false,
         .shape => |shape| {
             const before = (try dictionary.entries(arena, a, shape)) orelse return false;

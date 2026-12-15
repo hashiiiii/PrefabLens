@@ -7,13 +7,10 @@ const prefab = @import("prefab.zig");
 const root = @import("root.zig");
 const testing = std.testing;
 
-const diffmod = @import("diff.zig");
 const treemod = @import("tree.zig");
 
 // Index into parsed documents (union of before+after).
 pub const Index = struct {
-    // file_id -> DocDiff (status + fields). Speeds up component construction.
-    diff_by_id: std.AutoHashMap(i64, diffmod.DocDiff),
     // file_id -> *Document for structural resolution (after preferred).
     doc_by_id: std.AutoHashMap(i64, *model.Document),
 

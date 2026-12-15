@@ -858,7 +858,7 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
         _ = p.advance();
         const kv = splitKeyValue(line.text);
         if (!kv.has_colon) try p.diagnostics.append(p.arena, .invalid_map_entry);
-        if (mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(p.arena, .duplicate_key);
+        if (p.track_source and mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(p.arena, .duplicate_key);
         const value = if (kv.value.len == 0)
             try parseNestedValue(p, indent, depth)
         else
@@ -950,7 +950,7 @@ fn parseSeqMapItem(p: *Parser, dash_indent: usize, first_line: []const u8, depth
         _ = p.advance();
         const e = splitKeyValue(line.text);
         if (!e.has_colon) try p.diagnostics.append(p.arena, .invalid_map_entry);
-        if (mapContainsKey(entries.items, e.key)) try p.diagnostics.append(p.arena, .duplicate_key);
+        if (p.track_source and mapContainsKey(entries.items, e.key)) try p.diagnostics.append(p.arena, .duplicate_key);
         const value = if (e.value.len == 0)
             try parseNestedValue(p, key_indent, depth)
         else
@@ -1002,6 +1002,8 @@ fn emptyMap(arena: std.mem.Allocator) std.mem.Allocator.Error!*Node {
     return makeNode(arena, .{ .map = &[_]Entry{} });
 }
 
+// Only source-aware parsing reports duplicate keys. Scanning the preceding
+// entries for every key would make ordinary diffs quadratic on large maps.
 fn mapContainsKey(entries: []const Entry, key: []const u8) bool {
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.key, key)) return true;
@@ -1085,17 +1087,35 @@ fn parseValue(p: *Parser, raw: []const u8, depth: usize) Error!*Node {
     return n;
 }
 
+// Unity emits most references in these two forms. Avoid allocating a map and
+// scalar nodes for them, but leave other spellings to the full flow parser.
+fn simpleReference(inner: []const u8, track_source: bool) ?model.Ref {
+    const value = std.mem.cutPrefix(u8, std.mem.trim(u8, inner, " "), "fileID: ") orelse return null;
+    if (std.fmt.parseInt(i64, std.mem.trim(u8, value, " "), 10)) |file_id| {
+        return .{ .file_id = file_id };
+    } else |_| {}
+
+    // Merge needs the inner entry spans and strict GUID diagnostics. Two-way
+    // diffs retain even short GUIDs, just like the general parser.
+    if (track_source) return null;
+    const file_id, const rest = std.mem.cut(u8, value, ", guid: ") orelse return null;
+    const guid, const type_id = std.mem.cut(u8, rest, ", type: ") orelse return null;
+    if (guid.len == 0) return null;
+    for (guid) |byte| if (!std.ascii.isHex(byte)) return null;
+    return .{
+        .file_id = std.fmt.parseInt(i64, file_id, 10) catch return null,
+        .guid = guid,
+        .type_id = std.fmt.parseInt(i64, type_id, 10) catch return null,
+    };
+}
+
 // Parse a flow mapping `{a: b, c: d}`. Returns a Ref node if it has a `fileID` key.
 fn parseFlow(p: *Parser, s: []const u8, depth: usize) Error!*Node {
     const arena = p.arena;
     const inner = stripBrackets(s, '{', '}');
-    // Local references need no temporary map or scalar nodes. Preserve the general
-    // parser's nesting limit and let it handle every other spelling and malformed value.
-    const local = std.mem.trim(u8, inner, " ");
-    if (depth < max_nesting_depth and s[s.len - 1] == '}' and std.mem.startsWith(u8, local, "fileID: ")) {
-        if (std.fmt.parseInt(i64, std.mem.trim(u8, local[8..], " "), 10)) |file_id| {
-            return makeNode(arena, .{ .ref = .{ .file_id = file_id } });
-        } else |_| {}
+    // The scalar entries would otherwise be parsed one level deeper.
+    if (depth < max_nesting_depth and s[s.len - 1] == '}') {
+        if (simpleReference(inner, p.track_source)) |ref| return makeNode(arena, .{ .ref = ref });
     }
     var entries: std.ArrayList(Entry) = .empty;
     var it = splitTopLevel(inner);
@@ -1110,7 +1130,7 @@ fn parseFlow(p: *Parser, s: []const u8, depth: usize) Error!*Node {
             try p.diagnostics.append(arena, .invalid_flow_value);
             continue;
         }
-        if (mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(arena, .duplicate_key);
+        if (p.track_source and mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(arena, .duplicate_key);
         const value = try parseValue(p, kv.value, depth + 1);
         try putEntrySpan(p, value, kv, spanForSlice(p.source_bytes, part), .invalid_flow_value);
         try entries.append(arena, .{ .key = kv.key, .value = value });

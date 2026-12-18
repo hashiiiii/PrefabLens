@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import { resolveGuids } from "../../../src/application/internal/guid-resolution";
 import type { GuidRepository } from "../../../src/domain/guid/guid-repository";
@@ -26,8 +26,8 @@ function searchRoutes(respond: (request: URL) => Response | Promise<Response>) {
   return { requests, client: createGithubGateway("https://api.github.test", "token", fetchRoute) };
 }
 
-describe("resolveGuids", () => {
-  it("uses the persistent GUID cache before Code Search", async () => {
+test.describe("resolveGuids", () => {
+  test("uses the persistent GUID cache before Code Search", async () => {
     const repository = new MemoryGuidRepository({
       "https://api.github.test:o/r": { cached: "Assets/Cached.prefab" },
     });
@@ -47,7 +47,7 @@ describe("resolveGuids", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("does not read Object.prototype values as cached GUIDs", async () => {
+  test("does not read Object.prototype values as cached GUIDs", async () => {
     const repository = new MemoryGuidRepository({
       "https://api.github.test:o/r": { other: "Assets/Other.prefab" },
     });
@@ -67,7 +67,7 @@ describe("resolveGuids", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("stops after ten Code Search requests", async () => {
+  test("stops after ten Code Search requests", async () => {
     const repository = new MemoryGuidRepository();
     const { client, requests } = searchRoutes(() => Response.json({ items: [{ path: "Assets/Sound.prefab.meta" }] }));
 
@@ -109,7 +109,7 @@ describe("resolveGuids", () => {
     ]);
   });
 
-  it("reports a Code Search rate limit without dropping resolved names", async () => {
+  test("reports a Code Search rate limit without dropping resolved names", async () => {
     const repository = new MemoryGuidRepository();
     const { client, requests } = searchRoutes((request) => {
       if (request.searchParams.get("q")?.includes('"first"')) {
@@ -132,7 +132,7 @@ describe("resolveGuids", () => {
     expect(requests).toHaveLength(2);
   });
 
-  it("shares one concurrent Code Search request for the same GUID", async () => {
+  test("shares one concurrent Code Search request for the same GUID", async () => {
     let startRoute!: () => void;
     const routeStarted = new Promise<void>((resolve) => {
       startRoute = resolve;

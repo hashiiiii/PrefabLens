@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
 import type { GithubGateway } from "../../../src/application/gateway/github";
@@ -50,13 +50,13 @@ function raw(bytes: Uint8Array): Response {
 
 let differ: DifferGateway;
 
-beforeAll(async () => {
+test.beforeAll(async () => {
   const bytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
   differ = await createDifferGateway(bytes);
 });
 
-describe("raw diff", () => {
-  it("uses an empty before side for an added file", async () => {
+test.describe("raw diff", () => {
+  test("uses an empty before side for an added file", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -102,7 +102,7 @@ describe("raw diff", () => {
     ).toBe(false);
   });
 
-  it("uses a newer stored diff instead of the memory entry", async () => {
+  test("uses a newer stored diff instead of the memory entry", async () => {
     const client = githubClient((request) => {
       if (request.pathname === "/repos/o/r/pulls/1") {
         return json({ base: { sha: "base-tip" }, head: { sha: "head-sha" } });
@@ -161,7 +161,7 @@ describe("raw diff", () => {
     expect(second.json.resolved).toEqual({ def: "Assets/Sound.cs" });
   });
 
-  it("uses an empty after side for a removed file", async () => {
+  test("uses an empty after side for a removed file", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -204,7 +204,7 @@ describe("raw diff", () => {
     expect(requests.some((request) => request.searchParams.get("ref") === "head-sha")).toBe(false);
   });
 
-  it("treats a file missing from the PR list as modified", async () => {
+  test("treats a file missing from the PR list as modified", async () => {
     const client = githubClient((request) => {
       if (request.pathname === "/repos/o/r/pulls/1") {
         return json({ base: { sha: "base-tip" }, head: { sha: "head-sha" } });
@@ -252,7 +252,7 @@ describe("raw diff", () => {
     });
   });
 
-  it("reads a renamed base file from previousPath", async () => {
+  test("reads a renamed base file from previousPath", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -319,7 +319,7 @@ describe("raw diff", () => {
     expect(requests.some((request) => request.pathname === "/repos/o/r/contents/Assets/Foo.prefab")).toBe(false);
   });
 
-  it("reads new PR data after the 60-second cache expires", async () => {
+  test("reads new PR data after the 60-second cache expires", async () => {
     let now = Date.parse("2026-08-12T00:00:00Z");
     let headSha = "head-one";
     let filePath = "Assets/First.prefab";
@@ -363,7 +363,7 @@ describe("raw diff", () => {
     expect(refreshed.value.files.map((file) => file.path)).toEqual(["Assets/Second.prefab"]);
   });
 
-  it("renders a root commit as an all-added diff", async () => {
+  test("renders a root commit as an all-added diff", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -405,7 +405,7 @@ describe("raw diff", () => {
     expect(requests.some((request) => request.pathname.startsWith("/repos/o/r/pulls/"))).toBe(false);
   });
 
-  it("prefers blob SHA and falls back after a 404", async () => {
+  test("prefers blob SHA and falls back after a 404", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -468,7 +468,7 @@ describe("raw diff", () => {
     expect(requests.some((request) => request.searchParams.get("ref") === "base-sha")).toBe(false);
   });
 
-  it("uses the contents API after a truncated base tree", async () => {
+  test("uses the contents API after a truncated base tree", async () => {
     const requests: URL[] = [];
     const client = githubClient((request) => {
       requests.push(request);
@@ -525,7 +525,7 @@ describe("raw diff", () => {
     ).toBe(true);
   });
 
-  it("propagates a base-tree rate limit", async () => {
+  test("propagates a base-tree rate limit", async () => {
     const client = githubClient((request) => {
       if (request.pathname === "/repos/o/r/pulls/1") {
         return json({ base: { sha: "base-tip" }, head: { sha: "head-sha" } });
@@ -546,7 +546,7 @@ describe("raw diff", () => {
     });
   });
 
-  it("reads a removed meta file from its files API SHA", async () => {
+  test("reads a removed meta file from its files API SHA", async () => {
     const requests: URL[] = [];
     const metaPath = "Assets/S.cs.meta";
     const client = githubClient((request) => {

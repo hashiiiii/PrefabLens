@@ -1,8 +1,10 @@
-// @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { type DiffV2, emptyDiff } from "../../../src/domain/diff/types";
 import { must } from "../../../src/internal/must";
 import { render, renderLoading, renderSignInPending } from "../../../src/presentation/internal/render";
+import { useDom } from "../../support/dom";
+
+useDom();
 
 function freshRoot(): ShadowRoot {
   const host = document.createElement("div");
@@ -10,12 +12,8 @@ function freshRoot(): ShadowRoot {
   return host.attachShadow({ mode: "open" });
 }
 
-describe("render", () => {
-  beforeEach(() => {
-    document.body.innerHTML = "";
-  });
-
-  it("formats local, null, built-in, and unresolved references", () => {
+test.describe("render", () => {
+  test("formats local, null, built-in, and unresolved references", () => {
     const refs: DiffV2 = {
       ...emptyDiff(),
       unresolvedGuids: ["ghi"],
@@ -56,7 +54,7 @@ describe("render", () => {
     expect(text).not.toContain("#0");
   });
 
-  it("renders repository strings as text", () => {
+  test("renders repository strings as text", () => {
     const hostile: DiffV2 = {
       ...emptyDiff(),
       unresolvedGuids: [],
@@ -79,7 +77,7 @@ describe("render", () => {
     expect(root.textContent).toContain("<img src=x onerror=alert(1)>");
   });
 
-  it("renders unresolved component and instance names", () => {
+  test("renders unresolved component and instance names", () => {
     const diff: DiffV2 = {
       ...emptyDiff(),
       unresolvedGuids: ["xyz", "zzz"],
@@ -116,13 +114,13 @@ describe("render", () => {
     expect(text).not.toContain("MonoBehaviour");
   });
 
-  it("renders an empty diff", () => {
+  test("renders an empty diff", () => {
     const root = freshRoot();
     render(root, { ...emptyDiff(), unresolvedGuids: [], roots: [], loose: [] });
     expect(root.textContent).toContain("No semantic changes");
   });
 
-  it("renders an accessible loading state", () => {
+  test("renders an accessible loading state", () => {
     const root = freshRoot();
     renderLoading(root);
     const status = must(root.querySelector('[role="status"]'));
@@ -131,8 +129,8 @@ describe("render", () => {
   });
 });
 
-describe("renderSignInPending", () => {
-  it("renders a secure Device Flow link", () => {
+test.describe("renderSignInPending", () => {
+  test("renders a secure Device Flow link", () => {
     const root = freshRoot();
     renderSignInPending(root, "ABCD-1234", "https://github.com/login/device");
     expect(root.querySelector("code")?.textContent).toBe("ABCD-1234");

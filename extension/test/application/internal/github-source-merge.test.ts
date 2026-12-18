@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession, type DiffContext } from "../../../src/application/diff/create-diff-session";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
 import { mergeGithubSources } from "../../../src/application/internal/github-source-merge";
@@ -69,13 +69,13 @@ function context(baseShas: Map<string, string> | null = new Map()): DiffContext 
 
 let differ: DifferGateway;
 
-beforeAll(async () => {
+test.beforeAll(async () => {
   const bytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
   differ = await createDifferGateway(bytes);
 });
 
-describe("mergeGithubSources", () => {
-  it("fetches a resolved source from the head and merges it", async () => {
+test.describe("mergeGithubSources", () => {
+  test("fetches a resolved source from the head and merges it", async () => {
     const { client, requests } = githubRoutes((request) =>
       request.pathname === "/repos/o/r/contents/Assets/Source.prefab" && request.searchParams.get("ref") === "head-sha"
         ? raw(SOURCE_PREFAB)
@@ -105,7 +105,7 @@ describe("mergeGithubSources", () => {
     ]);
   });
 
-  it("fetches a removed source from the base", async () => {
+  test("fetches a removed source from the base", async () => {
     const { client, requests } = githubRoutes((request) =>
       request.pathname === "/repos/o/r/git/blobs/source-base-blob"
         ? raw(SOURCE_PREFAB)
@@ -132,7 +132,7 @@ describe("mergeGithubSources", () => {
     expect(requests.map((request) => request.pathname)).toEqual(["/repos/o/r/git/blobs/source-base-blob"]);
   });
 
-  it("skips a binary source and keeps the available diff", async () => {
+  test("skips a binary source and keeps the available diff", async () => {
     const { client, requests } = githubRoutes(() => raw(BINARY_ASSET));
     const first = firstDiff(differ, new Uint8Array(), VARIANT_PREFAB, { src0: "Assets/Source.prefab" });
 
@@ -154,7 +154,7 @@ describe("mergeGithubSources", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("stops after three source rounds", async () => {
+  test("stops after three source rounds", async () => {
     const sources = new Map([
       ["/repos/o/r/contents/Assets/S0.prefab", nestedSource(100, "src1")],
       ["/repos/o/r/contents/Assets/S1.prefab", nestedSource(200, "src2")],
@@ -196,7 +196,7 @@ describe("mergeGithubSources", () => {
     expect(result.status).toBe("complete");
   });
 
-  it("does not repeat a source that makes no progress", async () => {
+  test("does not repeat a source that makes no progress", async () => {
     const { client, requests } = githubRoutes(() => new Response(null, { status: 404 }));
     const first = firstDiff(differ, new Uint8Array(), VARIANT_PREFAB, { src0: "Assets/Missing.prefab" });
 
@@ -218,7 +218,7 @@ describe("mergeGithubSources", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("keeps the first diff when the source path is unresolved", async () => {
+  test("keeps the first diff when the source path is unresolved", async () => {
     const { client, requests } = githubRoutes(() => new Response(null, { status: 500 }));
     const first: DiffV2 = firstDiff(differ, new Uint8Array(), VARIANT_PREFAB);
 

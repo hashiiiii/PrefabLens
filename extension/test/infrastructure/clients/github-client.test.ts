@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { isRateLimited } from "../../../src/application/gateway/github";
 import { err, ok } from "../../../src/domain/result";
 import { createGithubGateway, createQueuedGithubGateway } from "../../../src/infrastructure/clients/github-client";
@@ -29,8 +29,8 @@ class VirtualClock {
   };
 }
 
-describe("createGithubGateway", () => {
-  it("returns the merge base", async () => {
+test.describe("createGithubGateway", () => {
+  test("returns the merge base", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       switch (requestKey(input, init)) {
         case `GET ${API}/repos/o/r/pulls/7`:
@@ -47,7 +47,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(ok({ baseSha: "merge-base", headSha: "head-sha" }));
   });
 
-  it("paginates pull request files after 100 entries", async () => {
+  test("paginates pull request files after 100 entries", async () => {
     const firstPage = Array.from({ length: 100 }, (_, index) => ({
       filename: `f${index}.cs`,
       status: "modified",
@@ -83,7 +83,7 @@ describe("createGithubGateway", () => {
     });
   });
 
-  it("returns the first commit parent and maps its files", async () => {
+  test("returns the first commit parent and maps its files", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) === `GET ${API}/repos/o/r/commits/abc1234?per_page=300&page=1`) {
         return json({
@@ -106,7 +106,7 @@ describe("createGithubGateway", () => {
     );
   });
 
-  it("stops commit pagination after ten full pages", async () => {
+  test("stops commit pagination after ten full pages", async () => {
     const accepted = new Set(
       Array.from({ length: 10 }, (_, index) =>
         requestKey(`${API}/repos/o/r/commits/root?per_page=300&page=${index + 1}`),
@@ -134,7 +134,7 @@ describe("createGithubGateway", () => {
     expect(result.value.files).toHaveLength(3_000);
   });
 
-  it("encodes compare refs and maps removed files", async () => {
+  test("encodes compare refs and maps removed files", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) === `GET ${API}/repos/o/r/compare/feat%2Fx...main`) {
         return json({
@@ -155,7 +155,7 @@ describe("createGithubGateway", () => {
     );
   });
 
-  it("requests the SHA media type and trims the response", async () => {
+  test("requests the SHA media type and trims the response", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/commits/feat%2Fx`) {
         return unexpectedRequest(input, init);
@@ -169,7 +169,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(ok("full-head-sha"));
   });
 
-  it("requests raw file content with encoded path segments", async () => {
+  test("requests raw file content with encoded path segments", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/contents/Assets/My%20Prefab%231.prefab?ref=sha1`) {
         return unexpectedRequest(input, init);
@@ -190,7 +190,7 @@ describe("createGithubGateway", () => {
     expect([...must(result.value)]).toEqual([1, 2, 3]);
   });
 
-  it("returns null when file content is absent", async () => {
+  test("returns null when file content is absent", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/contents/gone.prefab?ref=sha1`) {
         return unexpectedRequest(input, init);
@@ -203,7 +203,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(ok(null));
   });
 
-  it("requests raw bytes by blob SHA", async () => {
+  test("requests raw bytes by blob SHA", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/git/blobs/blob1`) {
         return unexpectedRequest(input, init);
@@ -219,7 +219,7 @@ describe("createGithubGateway", () => {
     expect([...must(result.value)]).toEqual([1, 2, 3]);
   });
 
-  it("returns the asset path from metadata search", async () => {
+  test("returns the asset path from metadata search", async () => {
     const url = `${API}/search/code?q=${encodeURIComponent('"abc123" repo:o/r extension:meta')}&per_page=1`;
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${url}`) return unexpectedRequest(input, init);
@@ -231,7 +231,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(ok("Assets/Scripts/Player.cs"));
   });
 
-  it("returns null for empty and non-metadata search results", async () => {
+  test("returns null for empty and non-metadata search results", async () => {
     const emptyUrl = `${API}/search/code?q=${encodeURIComponent('"empty" repo:o/r extension:meta')}&per_page=1`;
     const nonMetaUrl = `${API}/search/code?q=${encodeURIComponent('"odd" repo:o/r extension:meta')}&per_page=1`;
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -250,7 +250,7 @@ describe("createGithubGateway", () => {
     expect(await client.searchMetaByGuid("o", "r", "odd")).toEqual(ok(null));
   });
 
-  it("keeps the residual metadata search fallback", async () => {
+  test("keeps the residual metadata search fallback", async () => {
     const unindexedUrl = `${API}/search/code?q=${encodeURIComponent('"unindexed" repo:o/r extension:meta')}&per_page=1`;
     const failedUrl = `${API}/search/code?q=${encodeURIComponent('"failed" repo:o/r extension:meta')}&per_page=1`;
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -269,7 +269,7 @@ describe("createGithubGateway", () => {
     expect(await client.searchMetaByGuid("o", "r", "failed")).toEqual(ok(null));
   });
 
-  it("returns metadata blobs with the truncation state", async () => {
+  test("returns metadata blobs with the truncation state", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/git/trees/H?recursive=1`) {
         return unexpectedRequest(input, init);
@@ -298,7 +298,7 @@ describe("createGithubGateway", () => {
     );
   });
 
-  it("maps every blob path with the truncation state", async () => {
+  test("maps every blob path with the truncation state", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/git/trees/merge-base?recursive=1`) {
         return unexpectedRequest(input, init);
@@ -324,7 +324,7 @@ describe("createGithubGateway", () => {
     ]);
   });
 
-  it("posts a GraphQL query and maps blob text", async () => {
+  test("posts a GraphQL query and maps blob text", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `POST ${API}/graphql`) return unexpectedRequest(input, init);
       const headers = new Headers(init?.headers);
@@ -343,7 +343,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(ok({ sha1: "guid: g1\n", sha2: null }));
   });
 
-  it("classifies an HTTP 429 response as rate-limited", async () => {
+  test("classifies an HTTP 429 response as rate-limited", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response("", { status: 429 });
@@ -356,7 +356,7 @@ describe("createGithubGateway", () => {
     expect(isRateLimited(result.error)).toBe(true);
   });
 
-  it("classifies Retry-After on HTTP 403 as rate-limited", async () => {
+  test("classifies Retry-After on HTTP 403 as rate-limited", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response("", { status: 403, headers: { "retry-after": "60" } });
@@ -369,7 +369,7 @@ describe("createGithubGateway", () => {
     expect(isRateLimited(result.error)).toBe(true);
   });
 
-  it("classifies an exhausted REST quota as rate-limited", async () => {
+  test("classifies an exhausted REST quota as rate-limited", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0" } });
@@ -382,7 +382,7 @@ describe("createGithubGateway", () => {
     expect(isRateLimited(result.error)).toBe(true);
   });
 
-  it("classifies a secondary rate-limit message as rate-limited", async () => {
+  test("classifies a secondary rate-limit message as rate-limited", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response('{"message":"Secondary rate limit"}', {
@@ -398,7 +398,7 @@ describe("createGithubGateway", () => {
     expect(isRateLimited(result.error)).toBe(true);
   });
 
-  it("maps a permission response to auth-failed", async () => {
+  test("maps a permission response to auth-failed", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response('{"message":"Resource not accessible by personal access token"}', {
@@ -412,7 +412,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(err({ kind: "auth-failed" }));
   });
 
-  it("maps a non-success response to fetch-failed", async () => {
+  test("maps a non-success response to fetch-failed", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
       return new Response("server error", { status: 500 });
@@ -423,7 +423,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(err({ kind: "fetch-failed" }));
   });
 
-  it("uses Retry-After before the reset time", async () => {
+  test("uses Retry-After before the reset time", async () => {
     const reset = Math.floor(Date.now() / 1000) + 30;
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/7`) return unexpectedRequest(input, init);
@@ -438,7 +438,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(err({ kind: "rate-limited", retryAfterMs: 12_000 }));
   });
 
-  it("converts the reset time to a relative wait", async () => {
+  test("converts the reset time to a relative wait", async () => {
     const reset = Math.floor(Date.now() / 1000) + 30;
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/7`) return unexpectedRequest(input, init);
@@ -456,7 +456,7 @@ describe("createGithubGateway", () => {
     expect(result.error.retryAfterMs).toBeLessThanOrEqual(30_000);
   });
 
-  it("omits advice when a rate-limit response has no advice header", async () => {
+  test("omits advice when a rate-limit response has no advice header", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/7`) return unexpectedRequest(input, init);
       return new Response('{"message":"Secondary rate limit"}', { status: 403 });
@@ -467,7 +467,7 @@ describe("createGithubGateway", () => {
     expect(result).toEqual(err({ kind: "rate-limited", retryAfterMs: undefined }));
   });
 
-  it("maps GraphQL RATE_LIMITED and keeps header advice", async () => {
+  test("maps GraphQL RATE_LIMITED and keeps header advice", async () => {
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `POST ${API}/graphql`) return unexpectedRequest(input, init);
       return json({ errors: [{ type: "RATE_LIMITED" }] }, 200, { "retry-after": "4" });
@@ -479,8 +479,8 @@ describe("createGithubGateway", () => {
   });
 });
 
-describe("createQueuedGithubGateway", () => {
-  it("returns rate-limited after two queue backoffs", async () => {
+test.describe("createQueuedGithubGateway", () => {
+  test("returns rate-limited after two queue backoffs", async () => {
     const clock = new VirtualClock();
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
@@ -497,7 +497,7 @@ describe("createQueuedGithubGateway", () => {
     expect(clock.now).toBe(60_000);
   });
 
-  it("does not retry an authentication response", async () => {
+  test("does not retry an authentication response", async () => {
     const clock = new VirtualClock();
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (requestKey(input, init) !== `GET ${API}/repos/o/r/pulls/1`) return unexpectedRequest(input, init);
@@ -512,7 +512,7 @@ describe("createQueuedGithubGateway", () => {
     expect(clock.now).toBe(0);
   });
 
-  it("shares one queue and runs the user lane first", async () => {
+  test("shares one queue and runs the user lane first", async () => {
     const activeResponse = Promise.withResolvers<Response>();
     const order: string[] = [];
     const fetchFn: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {

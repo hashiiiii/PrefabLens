@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import { getRepoIndex } from "../../../src/application/internal/repo-index";
 import type { GuidMap } from "../../../src/domain/guid/guid-map";
@@ -32,8 +32,8 @@ class MemoryRepoIndexRepository implements RepoIndexRepository {
   }
 }
 
-describe("getRepoIndex", () => {
-  it("builds and stores the GUID index from meta blobs", async () => {
+test.describe("getRepoIndex", () => {
+  test("builds and stores the GUID index from meta blobs", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway(API_BASE, "token", async (input, init) => {
       const request = new URL(String(input));
@@ -63,7 +63,7 @@ describe("getRepoIndex", () => {
     expect(requests.map((request) => request.pathname)).toEqual(["/repos/o/r/git/trees/H", "/graphql"]);
   });
 
-  it("uses the stored index when the tree SHA is unchanged", async () => {
+  test("uses the stored index when the tree SHA is unchanged", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway(API_BASE, "token", async (input) => {
       requests.push(new URL(String(input)));
@@ -76,7 +76,7 @@ describe("getRepoIndex", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("fetches only meta blobs missing from the stored SHA cache", async () => {
+  test("fetches only meta blobs missing from the stored SHA cache", async () => {
     const graphqlQueries: string[] = [];
     const client = createGithubGateway(API_BASE, "token", async (input, init) => {
       const request = new URL(String(input));
@@ -107,7 +107,7 @@ describe("getRepoIndex", () => {
     expect(result).toEqual({ gA: "Assets/A.cs", gB: "Assets/B.cs" });
   });
 
-  it("returns null for a truncated tree", async () => {
+  test("returns null for a truncated tree", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway(API_BASE, "token", async (input) => {
       const request = new URL(String(input));
@@ -124,7 +124,7 @@ describe("getRepoIndex", () => {
     expect(requests.map((request) => request.pathname)).toEqual(["/repos/o/r/git/trees/H"]);
   });
 
-  it("returns null for more than fifty thousand meta files", async () => {
+  test("returns null for more than fifty thousand meta files", async () => {
     const metas = Array.from({ length: 50_001 }, (_, index) => ({
       path: `Assets/F${index}.meta`,
       type: "blob",
@@ -146,7 +146,7 @@ describe("getRepoIndex", () => {
     expect(requests.map((request) => request.pathname)).toEqual(["/repos/o/r/git/trees/H"]);
   });
 
-  it("pins session fallback after a rate limit", async () => {
+  test("pins session fallback after a rate limit", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway(API_BASE, "token", async (input) => {
       requests.push(new URL(String(input)));
@@ -160,7 +160,7 @@ describe("getRepoIndex", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("retries after a non-rate-limit failure", async () => {
+  test("retries after a non-rate-limit failure", async () => {
     let treeAvailable = false;
     const client = createGithubGateway(API_BASE, "token", async (input) => {
       const request = new URL(String(input));

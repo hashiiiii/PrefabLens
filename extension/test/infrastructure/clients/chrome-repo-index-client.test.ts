@@ -1,10 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import type { RepoGuidIndex } from "../../../src/domain/guid/repo-guid-index";
 import { createChromeRepoIndexRepository } from "../../../src/infrastructure/clients/chrome-repo-index-client";
 import { MemoryStorageArea } from "../../support/memory-storage-area";
 
-describe("createChromeRepoIndexRepository", () => {
-  it("saves queued metadata GUIDs after an ignored capacity failure", async () => {
+test.describe("createChromeRepoIndexRepository", () => {
+  test("saves queued metadata GUIDs after an ignored capacity failure", async () => {
     const repoIndex = createChromeRepoIndexRepository(new MemoryStorageArea({}, 100));
 
     // Metadata caching stays best effort, but a failed write must not discard later additions.
@@ -17,7 +17,7 @@ describe("createChromeRepoIndexRepository", () => {
     expect(await repoIndex.loadGuids("api/o/r")).toEqual({ sha1: "g1" });
   });
 
-  it("stores index data separately from metadata GUIDs", async () => {
+  test("stores index data separately from metadata GUIDs", async () => {
     const repoIndex = createChromeRepoIndexRepository(new MemoryStorageArea());
 
     await repoIndex.saveGuids("api/o/r", { sha1: "g1" });
@@ -30,7 +30,7 @@ describe("createChromeRepoIndexRepository", () => {
     });
   });
 
-  it("ignores a failed metadata write and keeps the prior value", async () => {
+  test("ignores a failed metadata write and keeps the prior value", async () => {
     const initial = { "metaGuids:api/o/r": { sha1: "g1" } };
     const repoIndex = createChromeRepoIndexRepository(new MemoryStorageArea(initial, JSON.stringify(initial).length));
 
@@ -38,7 +38,7 @@ describe("createChromeRepoIndexRepository", () => {
     expect(await repoIndex.loadGuids("api/o/r")).toEqual({ sha1: "g1" });
   });
 
-  it("ignores a failed index write and keeps the prior value", async () => {
+  test("ignores a failed index write and keeps the prior value", async () => {
     const prior: RepoGuidIndex = { treeSha: "tree-1", guids: { g1: "Assets/A.cs" } };
     const initial = { "guidIndex:api/o/r": prior };
     const repoIndex = createChromeRepoIndexRepository(new MemoryStorageArea(initial, JSON.stringify(initial).length));

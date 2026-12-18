@@ -11,7 +11,7 @@
     "lint": "biome ci --reporter=default .",
     "fmt": "biome check --write .",
     "pretest": "zig build wasm",
-    "test": "vitest run",
+    "test": "playwright test --config playwright.unit.config.ts",
     "size": "node scripts/check-wasm-size.mjs",
     "e2e": "node build.mjs --e2e && playwright test"
   },
@@ -19,10 +19,10 @@
     "@biomejs/biome": "^2.5.2",
     "@playwright/test": "^1.61.1",
     "@types/chrome": "^0.3.0",
+    "@types/jsdom": "^30.0.0",
     "@types/node": "^24.13.2",
     "esbuild": "^0.28.1",
     "jsdom": "^31.0.0",
-    "typescript": "^7.0.2",
-    "vitest": "^5.0.0"
+    "typescript": "^7.0.2"
   }
 }

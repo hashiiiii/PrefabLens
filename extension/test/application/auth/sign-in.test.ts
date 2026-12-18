@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { type SignInEvent, signIn } from "../../../src/application/auth/sign-in";
 import { createChromeAuthRepository } from "../../../src/infrastructure/clients/chrome-auth-client";
 import { createGithubDeviceFlowGateway } from "../../../src/infrastructure/clients/github-device-flow-client";
@@ -22,8 +22,8 @@ async function collect(events: AsyncGenerator<SignInEvent>): Promise<SignInEvent
   return collected;
 }
 
-describe("signIn", () => {
-  it("completes sign-in after it emits the device code", async () => {
+test.describe("signIn", () => {
+  test("completes sign-in after it emits the device code", async () => {
     const area = new MemoryStorageArea();
     const authRepository = createChromeAuthRepository(area);
     const clock = new VirtualClock();
@@ -63,7 +63,7 @@ describe("signIn", () => {
     expect(state.inFlight).toBe(false);
   });
 
-  it("emits a request failure and clears in-flight state", async () => {
+  test("emits a request failure and clears in-flight state", async () => {
     const authRepository = createChromeAuthRepository(new MemoryStorageArea());
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -78,7 +78,7 @@ describe("signIn", () => {
     expect(state.inFlight).toBe(false);
   });
 
-  it("emits one terminal denied result", async () => {
+  test("emits one terminal denied result", async () => {
     const authRepository = createChromeAuthRepository(new MemoryStorageArea());
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -111,7 +111,7 @@ describe("signIn", () => {
     expect(await authRepository.loadPendingSignIn()).toBeUndefined();
   });
 
-  it("clears pending sign-in data after an unexpected token request rejection", async () => {
+  test("clears pending sign-in data after an unexpected token request rejection", async () => {
     const authRepository = createChromeAuthRepository(new MemoryStorageArea());
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -150,7 +150,7 @@ describe("signIn", () => {
     expect(state.inFlight).toBe(false);
   });
 
-  it("rejects a concurrent second start while the first request remains pending", async () => {
+  test("rejects a concurrent second start while the first request remains pending", async () => {
     const authRepository = createChromeAuthRepository(new MemoryStorageArea());
     const clock = new VirtualClock();
     const codeRequest = Promise.withResolvers<Response>();

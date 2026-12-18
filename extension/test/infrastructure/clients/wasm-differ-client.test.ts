@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
 import { createFixturesGateway } from "../../../src/infrastructure/clients/fixture-client";
 import { createDifferGateway, createDifferLoader } from "../../../src/infrastructure/clients/wasm-differ-client";
@@ -22,18 +22,18 @@ MonoBehaviour:
 const wasmBytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
 
 let differ: DifferGateway;
-beforeAll(async () => {
+test.beforeAll(async () => {
   differ = await createDifferGateway(wasmBytes);
 });
 
-describe("createDifferLoader", () => {
+test.describe("createDifferLoader", () => {
   let server: Server;
   let directory: string;
   let wasmPath: string;
   let wasmUrl: string;
   let requests: number;
 
-  beforeEach(async () => {
+  test.beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), "prefablens-wasm-"));
     wasmPath = join(directory, "prefablens.wasm");
     requests = 0;
@@ -53,13 +53,13 @@ describe("createDifferLoader", () => {
     wasmUrl = `http://127.0.0.1:${address.port}/prefablens.wasm`;
   });
 
-  afterEach(async () => {
+  test.afterEach(async () => {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("returns one real differ for repeated loads", async () => {
+  test("returns one real differ for repeated loads", async () => {
     await writeFile(wasmPath, wasmBytes);
     const loadDiffer = createDifferLoader(wasmUrl);
 
@@ -71,7 +71,7 @@ describe("createDifferLoader", () => {
     expect(first.diff(BEFORE, AFTER).ok).toBe(true);
   });
 
-  it("shares one pending initialization between concurrent calls", async () => {
+  test("shares one pending initialization between concurrent calls", async () => {
     await writeFile(wasmPath, wasmBytes);
     const loadDiffer = createDifferLoader(wasmUrl);
 
@@ -83,7 +83,7 @@ describe("createDifferLoader", () => {
     expect(first.diff(BEFORE, AFTER).ok).toBe(true);
   });
 
-  it("retries a failed fetch after the asset becomes available", async () => {
+  test("retries a failed fetch after the asset becomes available", async () => {
     // The demo fetcher rejects HTTP errors before WASM instantiation starts.
     const loadDiffer = createDifferLoader(wasmUrl, createFixturesGateway().fetchBytes);
     const [first, second] = await Promise.allSettled([loadDiffer(), loadDiffer()]);
@@ -105,7 +105,7 @@ describe("createDifferLoader", () => {
     expect(recovered.diff(BEFORE, AFTER).ok).toBe(true);
   });
 
-  it("retries after invalid WASM bytes are replaced", async () => {
+  test("retries after invalid WASM bytes are replaced", async () => {
     await writeFile(wasmPath, "Invalid WASM");
     const loadDiffer = createDifferLoader(wasmUrl);
 
@@ -121,8 +121,8 @@ describe("createDifferLoader", () => {
   });
 });
 
-describe("createDifferGateway", () => {
-  it("returns a parsed diff.v2 document", () => {
+test.describe("createDifferGateway", () => {
+  test("returns a parsed diff.v2 document", () => {
     const result = differ.diff(BEFORE, AFTER);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -136,7 +136,7 @@ describe("createDifferGateway", () => {
     });
   });
 
-  it("returns DiffFailure with the error name on core failure", () => {
+  test("returns DiffFailure with the error name on core failure", () => {
     let src = "--- !u!1 &1\nGameObject:\n";
     for (let d = 1; d <= 200; d++) src += `${"  ".repeat(d)}a:\n`;
     const hostile = enc.encode(src);
@@ -144,11 +144,11 @@ describe("createDifferGateway", () => {
     expect(result).toEqual({ ok: false, error: { kind: "diff-failed", message: "NestingTooDeep" } });
   });
 
-  it("rejects plain YAML metadata", () => {
+  test("rejects plain YAML metadata", () => {
     expect(differ.isUnityYaml(enc.encode("fileFormatVersion: 2\nguid: abc\n"))).toBe(false);
   });
 
-  it("requests a source prefab when the source is absent", () => {
+  test("requests a source prefab when the source is absent", () => {
     const variant = enc.encode(`--- !u!1001 &1001
 PrefabInstance:
   m_Modification:
@@ -165,7 +165,7 @@ PrefabInstance:
     expect(result.value.neededSources).toEqual([{ guid: "srcguid", side: "after" }]);
   });
 
-  it("diffWithAssets merges a source prefab into the instance node", () => {
+  test("diffWithAssets merges a source prefab into the instance node", () => {
     const variant = enc.encode(`--- !u!1001 &1001
 PrefabInstance:
   m_Modification:

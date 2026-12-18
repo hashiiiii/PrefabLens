@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
 import { resolveSemanticDiff } from "../../../src/application/internal/resolve-semantic-diff";
@@ -90,7 +90,7 @@ function sourceDiff(resolved?: Record<string, string>): DiffV2 {
 
 let differ: DifferGateway;
 
-beforeAll(async () => {
+test.beforeAll(async () => {
   const bytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
   differ = await createDifferGateway(bytes);
 });
@@ -101,8 +101,8 @@ async function collect<T>(stream: AsyncIterable<T>): Promise<T[]> {
   return values;
 }
 
-describe("resolveSemanticDiff", () => {
-  it("pushes repo-index names before the final JSON", async () => {
+test.describe("resolveSemanticDiff", () => {
+  test("pushes repo-index names before the final JSON", async () => {
     const { client } = githubRoutes(({ url }) => {
       if (url.pathname === "/repos/o/r/git/trees/head-sha") {
         return json({
@@ -152,7 +152,7 @@ describe("resolveSemanticDiff", () => {
     });
   });
 
-  it("uses Code Search only for GUIDs missing from the repo index", async () => {
+  test("uses Code Search only for GUIDs missing from the repo index", async () => {
     const { client, requests } = githubRoutes(({ url }) => {
       if (url.pathname === "/repos/o/r/git/trees/head-sha") {
         return json({
@@ -203,7 +203,7 @@ describe("resolveSemanticDiff", () => {
     });
   });
 
-  it("marks the final push rateLimited after a Code Search limit", async () => {
+  test("marks the final push rateLimited after a Code Search limit", async () => {
     const { client } = githubRoutes(({ url }) => {
       if (url.pathname === "/repos/o/r/git/trees/head-sha") {
         return json({ truncated: false, tree: [] });
@@ -249,7 +249,7 @@ describe("resolveSemanticDiff", () => {
     expect(messages.at(-1)).toMatchObject({ done: true, status: "rateLimited" });
   });
 
-  it("sends a failed final push after a source fetch failure", async () => {
+  test("sends a failed final push after a source fetch failure", async () => {
     const { client, requests } = githubRoutes(({ url }) => {
       if (url.pathname === "/repos/o/r/contents/Assets/Foo.prefab") return raw(VARIANT_PREFAB);
       if (url.pathname === "/repos/o/r/contents/Assets/Source.prefab") {
@@ -289,7 +289,7 @@ describe("resolveSemanticDiff", () => {
     expect(messages.at(-1)).toMatchObject({ done: true, status: "failed" });
   });
 
-  it("merges a source after its GUID resolves asynchronously", async () => {
+  test("merges a source after its GUID resolves asynchronously", async () => {
     const { client } = githubRoutes(({ url }) => {
       if (url.pathname === "/repos/o/r/git/trees/head-sha") {
         return json({
@@ -336,7 +336,7 @@ describe("resolveSemanticDiff", () => {
     expect(final?.json?.resolved).toEqual({ src0: "Assets/Source.prefab" });
   });
 
-  it("sends a final push after an unexpected rejection", async () => {
+  test("sends a final push after an unexpected rejection", async () => {
     const { client, requests } = githubRoutes(() => new Response(null, { status: 500 }));
     const indexRepository = new MemoryRepoIndexRepository();
     indexRepository.storageAvailable = false;

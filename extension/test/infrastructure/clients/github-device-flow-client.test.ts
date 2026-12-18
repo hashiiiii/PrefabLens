@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { err, ok } from "../../../src/domain/result";
 import { createGithubDeviceFlowGateway } from "../../../src/infrastructure/clients/github-device-flow-client";
 import type { JsonValue } from "../../../src/internal/json";
@@ -14,8 +14,8 @@ class VirtualClock {
   };
 }
 
-describe("createGithubDeviceFlowGateway", () => {
-  it("maps a successful device-code response", async () => {
+test.describe("createGithubDeviceFlowGateway", () => {
+  test("maps a successful device-code response", async () => {
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url !== "https://github.com/login/device/code") {
@@ -49,7 +49,7 @@ describe("createGithubDeviceFlowGateway", () => {
     );
   });
 
-  it("returns a failure for a device-code HTTP error", async () => {
+  test("returns a failure for a device-code HTTP error", async () => {
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url !== "https://github.com/login/device/code") {
@@ -63,7 +63,7 @@ describe("createGithubDeviceFlowGateway", () => {
     );
   });
 
-  it("returns the device-code error description", async () => {
+  test("returns the device-code error description", async () => {
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url !== "https://github.com/login/device/code") {
@@ -77,7 +77,7 @@ describe("createGithubDeviceFlowGateway", () => {
     );
   });
 
-  it("returns the token from the first poll", async () => {
+  test("returns the token from the first poll", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -107,7 +107,7 @@ describe("createGithubDeviceFlowGateway", () => {
     expect(clock.now).toBe(5_000);
   });
 
-  it("repeats with the same interval after authorization_pending", async () => {
+  test("repeats with the same interval after authorization_pending", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -131,7 +131,7 @@ describe("createGithubDeviceFlowGateway", () => {
     expect(clock.now).toBe(15_000);
   });
 
-  it("uses the response interval after slow_down", async () => {
+  test("uses the response interval after slow_down", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -155,7 +155,7 @@ describe("createGithubDeviceFlowGateway", () => {
     expect(clock.now).toBe(13_000);
   });
 
-  it("adds five seconds when slow_down has no interval", async () => {
+  test("adds five seconds when slow_down has no interval", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -179,7 +179,7 @@ describe("createGithubDeviceFlowGateway", () => {
     expect(clock.now).toBe(15_000);
   });
 
-  it("maps expired_token to expired", async () => {
+  test("maps expired_token to expired", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -201,7 +201,7 @@ describe("createGithubDeviceFlowGateway", () => {
     ).resolves.toEqual({ status: "expired" });
   });
 
-  it("maps access_denied to denied", async () => {
+  test("maps access_denied to denied", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -223,7 +223,7 @@ describe("createGithubDeviceFlowGateway", () => {
     ).resolves.toEqual({ status: "denied" });
   });
 
-  it("maps incorrect_client_credentials to failed", async () => {
+  test("maps incorrect_client_credentials to failed", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -245,7 +245,7 @@ describe("createGithubDeviceFlowGateway", () => {
     ).resolves.toEqual({ status: "failed" });
   });
 
-  it("maps a token HTTP error to failed", async () => {
+  test("maps a token HTTP error to failed", async () => {
     const clock = new VirtualClock();
     const route: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);

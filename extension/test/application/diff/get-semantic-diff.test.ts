@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import { getSemanticDiff } from "../../../src/application/diff/get-semantic-diff";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
@@ -88,7 +88,7 @@ class MemoryRepoIndexRepository implements RepoIndexRepository {
 
 let differ: DifferGateway;
 
-beforeAll(async () => {
+test.beforeAll(async () => {
   const bytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
   differ = await createDifferGateway(bytes);
 });
@@ -99,8 +99,8 @@ async function collect<T>(stream: AsyncIterable<T>): Promise<T[]> {
   return values;
 }
 
-describe("getSemanticDiff", () => {
-  it("yields access-token-missing before network work", async () => {
+test.describe("getSemanticDiff", () => {
+  test("yields access-token-missing before network work", async () => {
     const requests: URL[] = [];
     const stream = getSemanticDiff(
       new MemoryAuthRepository(undefined),
@@ -129,7 +129,7 @@ describe("getSemanticDiff", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("yields a context failure without starting a diff", async () => {
+  test("yields a context failure without starting a diff", async () => {
     const requests: URL[] = [];
     const stream = getSemanticDiff(
       new MemoryAuthRepository("token"),
@@ -159,7 +159,7 @@ describe("getSemanticDiff", () => {
     ]);
   });
 
-  it("yields pending before it starts Code Search", async () => {
+  test("yields pending before it starts Code Search", async () => {
     let startSearch!: () => void;
     const searchStarted = new Promise<void>((resolve) => {
       startSearch = resolve;

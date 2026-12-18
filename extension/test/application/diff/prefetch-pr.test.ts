@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import { beforeAll, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createDiffSession } from "../../../src/application/diff/create-diff-session";
 import { prefetchPr } from "../../../src/application/diff/prefetch-pr";
 import type { DifferGateway } from "../../../src/application/gateway/differ";
@@ -75,13 +75,13 @@ class MemoryRepoIndexRepository implements RepoIndexRepository {
 
 let differ: DifferGateway;
 
-beforeAll(async () => {
+test.beforeAll(async () => {
   const bytes = readFileSync(new URL("../../../../zig-out/bin/prefablens.wasm", import.meta.url));
   differ = await createDifferGateway(bytes);
 });
 
-describe("prefetchPr", () => {
-  it("stores prefetched diffs in the diff repository", async () => {
+test.describe("prefetchPr", () => {
+  test("stores prefetched diffs in the diff repository", async () => {
     const client = createGithubGateway("https://api.github.com", "token", async (input) => {
       const request = new URL(String(input));
       if (request.pathname === "/repos/o/r/pulls/1") {
@@ -127,7 +127,7 @@ describe("prefetchPr", () => {
     });
   });
 
-  it("stores a semantic diff from the repo index without Code Search", async () => {
+  test("stores a semantic diff from the repo index without Code Search", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway("https://api.github.com", "token", async (input) => {
       const request = new URL(String(input));
@@ -179,7 +179,7 @@ describe("prefetchPr", () => {
     expect(requests.some((request) => request.pathname === "/search/code")).toBe(false);
   });
 
-  it("uses a stored diff after a worker restart", async () => {
+  test("uses a stored diff after a worker restart", async () => {
     const requests: URL[] = [];
     const client = createGithubGateway("https://api.github.com", "token", async (input) => {
       const request = new URL(String(input));
@@ -237,7 +237,7 @@ describe("prefetchPr", () => {
     );
   });
 
-  it("prefetches only Unity files and stops at one hundred", async () => {
+  test("prefetches only Unity files and stops at one hundred", async () => {
     const files = Array.from({ length: 120 }, (_, index) => ({
       filename: `Assets/F${index}.prefab`,
       status: "modified",
@@ -290,7 +290,7 @@ describe("prefetchPr", () => {
     expect(requests.some((request) => request.pathname.endsWith("/git/blobs/readme-head"))).toBe(false);
   });
 
-  it("does not store an oversized file", async () => {
+  test("does not store an oversized file", async () => {
     const oversized = new Uint8Array(13 * 1024 * 1024);
     const client = createGithubGateway("https://api.github.com", "token", async (input) => {
       const request = new URL(String(input));
@@ -331,7 +331,7 @@ describe("prefetchPr", () => {
     expect(repository.data.size).toBe(0);
   });
 
-  it("stops the remaining prefetch work after a rate limit", async () => {
+  test("stops the remaining prefetch work after a rate limit", async () => {
     const files = Array.from({ length: 12 }, (_, index) => ({
       filename: `Assets/F${index}.prefab`,
       status: "modified",

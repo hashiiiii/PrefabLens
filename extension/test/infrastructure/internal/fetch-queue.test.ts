@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { rejects } from "node:assert/strict";
+import { expect, test } from "@playwright/test";
 import { isRateLimited } from "../../../src/application/gateway/github";
 import { createQueue } from "../../../src/infrastructure/internal/fetch-queue";
 
@@ -11,8 +12,8 @@ function deferred() {
   return { promise, resolve };
 }
 
-describe("createQueue", () => {
-  it("caps concurrent tasks at the limit", async () => {
+test.describe("createQueue", () => {
+  test("caps concurrent tasks at the limit", async () => {
     const queue = createQueue(2);
     let active = 0;
     let maxActive = 0;
@@ -33,7 +34,7 @@ describe("createQueue", () => {
     expect(maxActive).toBe(2);
   });
 
-  it("runs front tasks before queued ones", async () => {
+  test("runs front tasks before queued ones", async () => {
     // A user click must not wait behind the prefetch queue.
     const queue = createQueue(1);
     const order: string[] = [];
@@ -56,7 +57,7 @@ describe("createQueue", () => {
     expect(order).toEqual(["running", "user", "prefetch"]);
   });
 
-  it("keeps pumping after a task rejects", async () => {
+  test("keeps pumping after a task rejects", async () => {
     // If one failure stops the queue, every later fetch waits forever.
     const queue = createQueue(1);
     await expect(
@@ -67,7 +68,7 @@ describe("createQueue", () => {
     await expect(queue(async () => "next")).resolves.toBe("next");
   });
 
-  it("normalizes a synchronous throw into a rejection without losing a slot", async () => {
+  test("normalizes a synchronous throw into a rejection without losing a slot", async () => {
     // A synchronous throw can occur before task() returns a Promise.
     // The next task runs only when the active slot returns to the queue.
     const queue = createQueue(1);
@@ -78,7 +79,7 @@ describe("createQueue", () => {
     await expect(queue(async () => "next")).resolves.toBe("next");
   });
 
-  it("keeps pumping when a queued task throws synchronously on dispatch", async () => {
+  test("keeps pumping when a queued task throws synchronously on dispatch", async () => {
     // pump() dispatches this task from a Promise callback.
     // The synchronous throw must reject the task and release the queue.
     const queue = createQueue(1);
@@ -125,8 +126,8 @@ class VirtualClock {
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-describe("createQueue rate limit backoff", () => {
-  it("retries a rate-limited task after the advised wait", async () => {
+test.describe("createQueue rate limit backoff", () => {
+  test("retries a rate-limited task after the advised wait", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     const task = queue(async () => {
@@ -145,14 +146,14 @@ describe("createQueue rate limit backoff", () => {
     expect(timeline).toEqual(["ok"]);
   });
 
-  it("caps each rate-limit wait at sixty seconds", async () => {
+  test("caps each rate-limit wait at sixty seconds", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     // A ten-minute wait prevents the UI from showing the manual retry message.
     const capped = queue(async () => {
       throw { kind: "rate-limited", retryAfterMs: 600_000 };
     });
-    const cappedRejects = expect(capped).rejects.toSatisfy(isRateLimited);
+    const cappedRejects = rejects(capped, isRateLimited);
     await flush();
     expect(clock.now).toBe(60_000);
     clock.advanceTo(60_000);
@@ -162,13 +163,13 @@ describe("createQueue rate limit backoff", () => {
     await cappedRejects;
   });
 
-  it("uses thirty seconds when a response has no retry advice", async () => {
+  test("uses thirty seconds when a response has no retry advice", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     const noAdvice = queue(async () => {
       throw { kind: "rate-limited" };
     });
-    const noAdviceRejects = expect(noAdvice).rejects.toSatisfy(isRateLimited);
+    const noAdviceRejects = rejects(noAdvice, isRateLimited);
     await flush();
     expect(clock.now).toBe(30_000);
     clock.advanceTo(30_000);
@@ -178,13 +179,13 @@ describe("createQueue rate limit backoff", () => {
     await noAdviceRejects;
   });
 
-  it("gives up after two retries and surfaces the original error", async () => {
+  test("gives up after two retries and surfaces the original error", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     const task = queue(async () => {
       throw { kind: "rate-limited", retryAfterMs: 1_000 };
     });
-    const taskRejects = expect(task).rejects.toSatisfy(isRateLimited);
+    const taskRejects = rejects(task, isRateLimited);
     await flush();
     expect(clock.now).toBe(1_000);
     clock.advanceTo(1_000);
@@ -194,7 +195,7 @@ describe("createQueue rate limit backoff", () => {
     await taskRejects;
   });
 
-  it("pauses queued work during backoff instead of failing it", async () => {
+  test("pauses queued work during backoff instead of failing it", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     const timeline: string[] = [];
@@ -219,7 +220,7 @@ describe("createQueue rate limit backoff", () => {
     expect(timeline).toEqual(["retried", "later"]);
   });
 
-  it("runs user tasks before a retried prefetch task after backoff", async () => {
+  test("runs user tasks before a retried prefetch task after backoff", async () => {
     const clock = new VirtualClock();
     const queue = createQueue(1, clock.sleep);
     const order: string[] = [];

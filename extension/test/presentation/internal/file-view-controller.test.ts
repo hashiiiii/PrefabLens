@@ -1,7 +1,9 @@
-// @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { createFileViewController } from "../../../src/presentation/internal/file-view-controller";
 import type { ViewMode } from "../../../src/presentation/internal/view-mode";
+import { useDom } from "../../support/dom";
+
+useDom();
 
 function pressed(controller: HTMLElement, view: ViewMode): string | null {
   return (
@@ -9,13 +11,8 @@ function pressed(controller: HTMLElement, view: ViewMode): string | null {
   );
 }
 
-describe("createFileViewController", () => {
-  beforeEach(() => {
-    document.head.replaceChildren();
-    document.body.replaceChildren();
-  });
-
-  it("repairs one semantic host without starting semantic work", () => {
+test.describe("createFileViewController", () => {
+  test("repairs one semantic host without starting semantic work", () => {
     const selected: ViewMode[] = [];
     const semanticRoots: ShadowRoot[] = [];
     const raw = document.createElement("div");

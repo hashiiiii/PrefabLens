@@ -1,21 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import type { ViewMode } from "../../../src/presentation/internal/view-mode";
 import { createViewState } from "../../../src/presentation/internal/view-state";
 
-describe("view state", () => {
-  it("getFile uses the page default when the file has no override", () => {
+test.describe("view state", () => {
+  test("getFile uses the page default when the file has no override", () => {
     const state = createViewState("semantic", () => {});
     expect(state.getFile("a.prefab")).toBe("semantic");
   });
 
-  it("setFile overrides the page default for that path only", () => {
+  test("setFile overrides the page default for that path only", () => {
     const state = createViewState("semantic", () => {});
     state.setFile("a.prefab", "raw");
     expect(state.getFile("a.prefab")).toBe("raw");
     expect(state.getFile("b.prefab")).toBe("semantic");
   });
 
-  it("clearFiles drops overrides and keeps the page default", () => {
+  test("clearFiles drops overrides and keeps the page default", () => {
     const state = createViewState("semantic", () => {});
     state.setFile("a.prefab", "raw");
     state.clearFiles();
@@ -23,7 +23,7 @@ describe("view state", () => {
     expect(state.page).toBe("semantic");
   });
 
-  it("savePage to a new view saves, notifies, and clears overrides", () => {
+  test("savePage to a new view saves, notifies, and clears overrides", () => {
     const saved: ViewMode[] = [];
     const notified: ViewMode[] = [];
     const state = createViewState("raw", (view) => void saved.push(view));
@@ -38,7 +38,7 @@ describe("view state", () => {
   });
 
   // A same-value click still realigns files. Save only on a real change.
-  it("savePage to the current view still clears overrides and does not save", () => {
+  test("savePage to the current view still clears overrides and does not save", () => {
     const saved: ViewMode[] = [];
     const notified: ViewMode[] = [];
     const state = createViewState("semantic", (view) => void saved.push(view));
@@ -52,7 +52,7 @@ describe("view state", () => {
     expect(state.getFile("a.prefab")).toBe("semantic");
   });
 
-  it("savePage to the current view with no overrides does nothing", () => {
+  test("savePage to the current view with no overrides does nothing", () => {
     const saved: ViewMode[] = [];
     const notified: ViewMode[] = [];
     const state = createViewState("semantic", (view) => void saved.push(view));
@@ -64,7 +64,7 @@ describe("view state", () => {
     expect(notified).toEqual([]);
   });
 
-  it("setPage changes the page and clears overrides without saving", () => {
+  test("setPage changes the page and clears overrides without saving", () => {
     const saved: ViewMode[] = [];
     const notified: ViewMode[] = [];
     const state = createViewState("raw", (view) => void saved.push(view));
@@ -80,7 +80,7 @@ describe("view state", () => {
   });
 
   // storage.onChanged also fires on the originating tab.
-  it("setPage ignores the same value", () => {
+  test("setPage ignores the same value", () => {
     const saved: ViewMode[] = [];
     const notified: ViewMode[] = [];
     const state = createViewState("semantic", (view) => void saved.push(view));
@@ -92,7 +92,7 @@ describe("view state", () => {
     expect(saved).toEqual([]);
   });
 
-  it("unsubscribe stops later notifications", () => {
+  test("unsubscribe stops later notifications", () => {
     const notified: ViewMode[] = [];
     const state = createViewState("raw", () => {});
     const unsubscribe = state.subscribe((view) => void notified.push(view));

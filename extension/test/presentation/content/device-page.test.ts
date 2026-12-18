@@ -1,7 +1,9 @@
-// @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { must } from "../../../src/internal/must";
 import { fillDeviceCode } from "../../../src/presentation/content/device-page";
+import { useDom } from "../../support/dom";
+
+useDom();
 
 const FORM =
   '<form action="/login/device/confirmation" method="post">' +
@@ -26,15 +28,15 @@ function boxes(): HTMLInputElement[] {
   return [...document.querySelectorAll<HTMLInputElement>("input.js-user-code-field")];
 }
 
-describe("fillDeviceCode", () => {
-  it("fills the eight code boxes and omits the hyphen", () => {
+test.describe("fillDeviceCode", () => {
+  test("fills the eight code boxes and omits the hyphen", () => {
     document.body.innerHTML = FORM;
     fillDeviceCode(document, { userCode: "ABCD-1234", expiresAt: 10_000 }, 5_000);
 
     expect(boxes().map((box) => box.value)).toEqual(["A", "B", "C", "D", "1", "2", "3", "4"]);
   });
 
-  it("dispatches one input event for each filled box", () => {
+  test("dispatches one input event for each filled box", () => {
     document.body.innerHTML = FORM;
     let fired = 0;
     // GitHub uses input events to advance to the next box.
@@ -47,14 +49,14 @@ describe("fillDeviceCode", () => {
     expect(fired).toBe(8);
   });
 
-  it("does not change the form when the pending code expired", () => {
+  test("does not change the form when the pending code expired", () => {
     document.body.innerHTML = FORM;
     fillDeviceCode(document, { userCode: "ABCD-1234", expiresAt: 10_000 }, 10_001);
 
     expect(boxes().map((box) => box.value)).toStrictEqual(["", "", "", "", "", "", "", ""]);
   });
 
-  it("does not fill any box when one box has a value", () => {
+  test("does not fill any box when one box has a value", () => {
     document.body.innerHTML = FORM;
     must(boxes()[2]).value = "X";
     fillDeviceCode(document, { userCode: "ABCD-1234", expiresAt: 10_000 }, 5_000);
@@ -62,7 +64,7 @@ describe("fillDeviceCode", () => {
     expect(boxes().map((box) => box.value)).toEqual(["", "", "X", "", "", "", "", ""]);
   });
 
-  it("does not fill boxes when their count differs from the code length", () => {
+  test("does not fill boxes when their count differs from the code length", () => {
     document.body.innerHTML = FORM;
     must(boxes()[7]).remove();
     fillDeviceCode(document, { userCode: "ABCD-1234", expiresAt: 10_000 }, 5_000);

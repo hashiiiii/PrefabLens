@@ -1,19 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { type DiffV2, emptyDiff } from "../../../src/domain/diff/types";
 import { createChromeDiffRepository } from "../../../src/infrastructure/clients/chrome-diff-client";
 import { MemoryStorageArea } from "../../support/memory-storage-area";
 
 const DIFF: DiffV2 = emptyDiff();
 
-describe("createChromeDiffRepository", () => {
-  it("returns no diff for a missing key", async () => {
+test.describe("createChromeDiffRepository", () => {
+  test("returns no diff for a missing key", async () => {
     const area = new MemoryStorageArea();
     const diffs = createChromeDiffRepository(area);
 
     expect(await diffs.load("missing")).toBeUndefined();
   });
 
-  it("stores and loads a diff", async () => {
+  test("stores and loads a diff", async () => {
     const area = new MemoryStorageArea();
     const diffs = createChromeDiffRepository(area);
 
@@ -25,7 +25,7 @@ describe("createChromeDiffRepository", () => {
     expect(await diffs.load("base:head:Assets/Foo.prefab")).toEqual(DIFF);
   });
 
-  it("skips a diff above the session budget", async () => {
+  test("skips a diff above the session budget", async () => {
     const area = new MemoryStorageArea();
     const diffs = createChromeDiffRepository(area);
     const big: DiffV2 = { ...DIFF, unresolvedGuids: [" ".repeat(600 * 1024)] };
@@ -36,7 +36,7 @@ describe("createChromeDiffRepository", () => {
     expect(await area.get(null)).toEqual({});
   });
 
-  it("flushes stale diffs, preserves unrelated data, and stores the requested diff", async () => {
+  test("flushes stale diffs, preserves unrelated data, and stores the requested diff", async () => {
     const area = new MemoryStorageArea(
       {
         "diff:old1": DIFF,
@@ -58,7 +58,7 @@ describe("createChromeDiffRepository", () => {
     });
   });
 
-  it("resolves without persistence when the complete post-flush state exceeds capacity", async () => {
+  test("resolves without persistence when the complete post-flush state exceeds capacity", async () => {
     const area = new MemoryStorageArea(
       {
         "diff:old": DIFF,

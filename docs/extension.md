@@ -79,6 +79,8 @@ pnpm run build
 The size check, test setup, and build compile `core/` to WebAssembly with `zig build wasm`.  
 The size check enforces the gzip size limit in `scripts/check-wasm-size.mjs`.
 
+`pnpm test` runs the unit tests with Playwright Test in Node.js. DOM tests use jsdom, so no browser installation is required.
+
 To run the browser suite, install Playwright's Chromium dependencies once and run:
 
 ```sh

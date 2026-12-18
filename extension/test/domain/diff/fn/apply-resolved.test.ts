@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { expect, test } from "@playwright/test";
 import { applyResolved } from "../../../../src/domain/diff/fn/apply-resolved";
 import { type DiffV2, emptyDiff } from "../../../../src/domain/diff/types";
 
-describe("applyResolved", () => {
-  it("attaches names only for GUIDs that the diff references", () => {
+test.describe("applyResolved", () => {
+  test("attaches names only for GUIDs that the diff references", () => {
     const result = applyResolved(
       {
         ...emptyDiff(),
@@ -20,7 +20,7 @@ describe("applyResolved", () => {
     expect(result.resolved).toEqual({ aaa: "Assets/A.cs" });
   });
 
-  it("returns a new diff without changing the input", () => {
+  test("returns a new diff without changing the input", () => {
     const input: DiffV2 = {
       ...emptyDiff(),
       unresolvedGuids: ["aaa"],
@@ -34,7 +34,7 @@ describe("applyResolved", () => {
     expect(input.resolved).toBeUndefined();
   });
 
-  it("keeps a stored name when the new index has no match", () => {
+  test("keeps a stored name when the new index has no match", () => {
     const result = applyResolved(
       {
         ...emptyDiff(),

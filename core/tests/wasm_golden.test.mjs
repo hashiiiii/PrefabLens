@@ -142,3 +142,24 @@ test("broken assets TLV yields a clean error.v1 payload", () => {
   assert.equal(json.schema, "prefablens.error.v1");
   assert.equal(json.error, "TruncatedAssets");
 });
+
+test("a prefab source replacement survives both unresolved and resolved diffs", () => {
+  // Expanding both revisions against the new source would erase the only change.
+  const before = `--- !u!1001 &1001
+PrefabInstance:
+  m_Modification:
+    m_Modifications: []
+  m_SourcePrefab: {fileID: 100100000, guid: oldguid, type: 3}`;
+  const after = before.replace("oldguid", "srcguid");
+  for (const result of [callDiff(before, after), callDiffWithAssets(before, after, buildAssetsTlv({ srcguid: SOURCE }))]) {
+    const { roots } = JSON.parse(result);
+    assert.equal(roots.length, 1);
+    assert.equal(roots[0].status, "modified");
+    assert.equal(roots[0].sourceGuid, "srcguid");
+    const { overrides } = roots[0];
+    assert.equal(overrides.length, 1);
+    assert.equal(overrides[0].label, "Source Prefab");
+    assert.equal(overrides[0].before.ref.guid, "oldguid");
+    assert.equal(overrides[0].after.ref.guid, "srcguid");
+  }
+});

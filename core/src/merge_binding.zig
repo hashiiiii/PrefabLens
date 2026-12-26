@@ -61,10 +61,11 @@ pub fn collect(arena: std.mem.Allocator, state: *State, operations: *std.ArrayLi
         const operation_review = if (review_group) |group| if (group.scope == .item) try makeReviewMetadata(arena, group, preview_value) else null else null;
         const operation_path = if (review_group) |group| group.path else c.path;
         const operation_nodes = if (review_group) |group| group.nodes else c.nodes;
-        const operation_resolution: mm.Resolution = if (review_group) |group| if (group.automatic)
-            .{ .custom = preview_value.?.bytes }
-        else
-            .unresolved else .unresolved;
+        var operation_resolution: mm.Resolution = .unresolved;
+        if (review_group) |group| {
+            // A deleted collection has no preview node, unlike a retained empty array.
+            if (group.automatic) operation_resolution = if (preview_value) |preview| .{ .custom = preview.bytes } else .remove;
+        }
         try operations.append(arena, .{
             .id = id,
             .atomic_id = atomic_id,

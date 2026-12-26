@@ -591,6 +591,29 @@ test "review exposes an automatic collection change as a resolved operation" {
     try testing.expectEqualStrings(ours, try finish(arena, &built.plan));
 }
 
+test "review keeps a collection deletion while resolving an unrelated conflict" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  count: ";
+    const values = "  values: [1, 2]\n";
+    const base = prefix ++ "1\n" ++ values;
+    const kept = prefix ++ "2\n" ++ values;
+    const deleted = prefix ++ "3\n";
+    // Choosing count from the branch that still has values must not restore that field.
+    for ([_]Side{ .ours, .theirs }) |keep_side| {
+        const ours = if (keep_side == .ours) kept else deleted;
+        const theirs = if (keep_side == .theirs) kept else deleted;
+        var built = try buildForReview(arena, base, ours, theirs, .{});
+        try testing.expectEqual(@as(usize, 1), built.plan.unresolvedCount());
+        const count = for (built.plan.operations) |op| {
+            if (std.mem.eql(u8, op.property_path, "count")) break op.id;
+        } else return error.MissingConflict;
+        try resolve(arena, &built.plan, count, .{ .take = keep_side });
+        try testing.expectEqualStrings(prefix ++ "2\n", try finish(arena, &built.plan));
+    }
+}
+
 test "review automatic parallel dictionary stays collection scoped" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();

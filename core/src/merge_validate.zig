@@ -24,6 +24,41 @@ pub const Diagnostic = struct {
     }
 };
 
+// Unity checks the physics family per GameObject, not per scene or fileID.
+// Compound colliders are legal; even two different body classes are not.
+const Physics = struct {
+    const Dimension = enum { d2, d3 };
+    dimension: ?Dimension = null,
+    body: bool = false,
+    controller: bool = false,
+
+    fn add(self: *Physics, class_id: u32) ?[]const u8 {
+        const dimension: Dimension = switch (class_id) {
+            50 => .d2, // Rigidbody2D
+            54, 171741748 => .d3, // Rigidbody, ArticulationBody
+            // Collider2D and Collider subclasses from Unity's ClassID Reference.
+            53, 58, 60, 61, 66, 68, 70, 19719996, 893571522 => .d2,
+            56, 64, 65, 135, 136, 143, 146, 154 => .d3,
+            else => return null,
+        };
+        if (self.dimension != null and self.dimension != dimension)
+            return "Cannot mix 2D and 3D physics bodies or colliders on one GameObject.";
+        self.dimension = dimension;
+        switch (class_id) {
+            50, 54, 171741748 => {
+                if (self.body) return "Multiple physics bodies on one GameObject.";
+                self.body = true;
+            },
+            143 => {
+                if (self.controller) return "Multiple CharacterControllers on one GameObject.";
+                self.controller = true;
+            },
+            else => {},
+        }
+        return null;
+    }
+};
+
 const Index = struct {
     arena: std.mem.Allocator,
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
@@ -112,8 +147,7 @@ const Index = struct {
             };
             if (components.* != .seq) return self.invalid("Component membership and owner reference disagree.");
             var transform_count: usize = 0;
-            var rigidbody = false;
-            var rigidbody_2d = false;
+            var physics: Physics = .{};
             for (components.seq) |item| {
                 if (item.* != .map) return self.invalid("Component membership and owner reference disagree.");
                 const component_node = item.get("component") orelse
@@ -123,14 +157,10 @@ const Index = struct {
                 const component = self.documents.get(component_node.ref.file_id) orelse
                     return self.invalid("Component membership and owner reference disagree.");
                 if (component.class_id == 4 or component.class_id == 224) transform_count += 1;
-                // Different fileIDs do not make two physics bodies valid on one owner.
-                if (component.class_id == 54 or component.class_id == 50) {
-                    const seen = if (component.class_id == 54) &rigidbody else &rigidbody_2d;
-                    if (seen.*) {
-                        self.subject(document.file_id, "m_Component");
-                        return self.invalid("Duplicate Rigidbody or Rigidbody2D on one GameObject.");
-                    }
-                    seen.* = true;
+                if (physics.add(component.class_id)) |message| {
+                    self.subject(document.file_id, "m_Component");
+                    if (self.diagnostic) |diagnostic| diagnostic.related_id = component.file_id;
+                    return self.invalid(message);
                 }
                 const owner = try owners.getOrPut(self.arena, component.file_id);
                 if (owner.found_existing) return self.invalid("Component membership and owner reference disagree.");
@@ -610,12 +640,25 @@ test "prefab roots include variants but not stripped proxies or nested instances
     try validateForPath(arena, variant ++ "--- !u!4 &20 stripped\nTransform:\n  m_CorrespondingSourceObject: {fileID: 4100, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  m_PrefabInstance: {fileID: 8}\n", "Variant.prefab");
 }
 
-test "two physics bodies of one kind are not interchangeable with repeatable colliders" {
+test "one GameObject can combine colliders but cannot mix physics families or bodies" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const owner = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  - component: {fileID: 5}\n  - component: {fileID: 6}\n--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
-    // Class identity is not a general uniqueness constraint: compound colliders are common.
-    try validate(arena, owner ++ "--- !u!65 &5\nBoxCollider:\n  m_GameObject: {fileID: 1}\n--- !u!65 &6\nBoxCollider:\n  m_GameObject: {fileID: 1}\n");
-    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!50 &5\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n--- !u!50 &6\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n"));
+    const body = "--- !u!54 &5\nRigidbody:\n  m_GameObject: {fileID: 1}\n";
+    const body2d = "--- !u!50 &6\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n";
+    const box = "--- !u!65 &5\nBoxCollider:\n  m_GameObject: {fileID: 1}\n";
+    const other_box = "--- !u!65 &6\nBoxCollider:\n  m_GameObject: {fileID: 1}\n";
+    const box2d = "--- !u!61 &5\nBoxCollider2D:\n  m_GameObject: {fileID: 1}\n";
+    // These combinations match Unity's AddComponent rules even when the two
+    // branches allocated independent IDs and each branch is valid alone.
+    try validate(arena, owner ++ box ++ other_box);
+    try validate(arena, owner ++ body ++ other_box);
+    try validate(arena, owner ++ box2d ++ body2d);
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!50 &5\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n" ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ body ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ body ++ "--- !u!171741748 &6\nArticulationBody:\n  m_GameObject: {fileID: 1}\n"));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box2d ++ other_box));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!143 &5\nCharacterController:\n  m_GameObject: {fileID: 1}\n--- !u!143 &6\nCharacterController:\n  m_GameObject: {fileID: 1}\n"));
 }

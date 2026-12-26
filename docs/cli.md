@@ -216,7 +216,7 @@ If the text merge is clean but semantic resolution is incomplete, the driver emi
 Files outside UnityYAML use Git's text or binary fallback with Git's original conflict labels.
 
 PrefabLens treats a Transform or RectTransform rotation and its Euler hint as a single choice, including per-axis prefab overrides for the same target. If both sides change the rotation differently, choose one side instead of combining the axes.
-The final check rejects multiple roots in a `.prefab` (not a `.unity` scene) and duplicate Rigidbody or Rigidbody2D components of the same type on one GameObject. If the combined structure is invalid, the merge stays unresolved.
+The final check rejects multiple roots in a `.prefab` (not a `.unity` scene). On each GameObject, Unity permits at most one physics body (Rigidbody, Rigidbody2D or ArticulationBody) and one CharacterController. Multiple colliders are allowed, but 2D and 3D bodies or colliders cannot be mixed on the same GameObject. If the combined structure is invalid, the merge stays unresolved.
 
 The merge tool builds a semantic plan from the three input files and snapshots the initial `$MERGED` contents.  
 It does not parse conflict markers.  

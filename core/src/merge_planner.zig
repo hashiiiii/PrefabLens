@@ -2728,23 +2728,24 @@ test "merge planner: reports different content for the same added component" {
 }
 
 test "merge planner: composes component choices with an independent order choice" {
+    // fileID 66 is arbitrary; the MeshCollider class must be 64, not CompositeCollider2D (66).
     const base =
         "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  - component: {fileID: 54}\n  - component: {fileID: 65}\n  - component: {fileID: 66}\n" ++
         "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n" ++
         "--- !u!54 &54\nRigidbody:\n  m_GameObject: {fileID: 1}\n  m_Mass: 1\n" ++
         "--- !u!65 &65\nBoxCollider:\n  m_GameObject: {fileID: 1}\n  m_IsTrigger: 0\n" ++
-        "--- !u!66 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
+        "--- !u!64 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
     const ours =
         "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 65}\n  # Keep with component 65.\n  - component: {fileID: 4}\n  - component: {fileID: 54}\n  - component: {fileID: 66}\n" ++
         "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n" ++
         "--- !u!54 &54\nRigidbody:\n  m_GameObject: {fileID: 1}\n  m_Mass: 2\n" ++
         "--- !u!65 &65\nBoxCollider:\n  m_GameObject: {fileID: 1}\n  m_IsTrigger: 0\n" ++
-        "--- !u!66 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
+        "--- !u!64 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
     const theirs =
         "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  - component: {fileID: 66}\n  - component: {fileID: 65}\n" ++
         "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n" ++
         "--- !u!65 &65\nBoxCollider:\n  m_GameObject: {fileID: 1}\n  m_IsTrigger: 0\n" ++
-        "--- !u!66 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
+        "--- !u!64 &66\nMeshCollider:\n  m_GameObject: {fileID: 1}\n  m_Convex: 0\n";
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

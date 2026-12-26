@@ -193,7 +193,7 @@ fn planDictionary(arena: A, list: *std.ArrayList(Conflict), n: Nodes) Error!?*co
                 dictionary.sharedOrderChanged(theirs_entries, base_entries) and
                 sharedKeyOrderDiffers(ours_entries, theirs_entries))
             {
-                return try conflict(arena, list, n, .insertion_order, true);
+                return try conflict(arena, list, n, .insertion_order, shape != .parallel);
             }
             const use_theirs_order = dictionary.sharedOrderChanged(theirs_entries, base_entries) and
                 !dictionary.sharedOrderChanged(ours_entries, base_entries);
@@ -350,21 +350,8 @@ fn planParallelEntries(
         }
         try prefixConflicts(arena, list, first_conflict, try dictionaryKeyPath(arena, key));
     }
-    var fields: std.ArrayList(Field) = .empty;
-    const template = n.ours.?;
-    if (template.* == .map) {
-        for (template.map) |entry| {
-            if (std.mem.eql(u8, entry.key, "m_Keys") or std.mem.eql(u8, entry.key, "m_Values")) continue;
-            try fields.append(arena, .{
-                .key = entry.key,
-                .value = try planValue(arena, list, .{
-                    .base = if (n.base) |base| base.get(entry.key) else null,
-                    .ours = n.ours.?.get(entry.key),
-                    .theirs = if (n.theirs) |theirs| theirs.get(entry.key) else null,
-                }, false),
-            });
-        }
-    }
+    // A wrapper can carry metadata added on either side, not just fields present in Ours.
+    var fields = try planMapFields(arena, list, n, true);
     const key_seq = try alloc(arena, .{ .accepted = try node(arena, .{ .seq = try key_nodes.toOwnedSlice(arena) }) });
     const value_seq = try alloc(arena, .{ .sequence = try value_pieces.toOwnedSlice(arena) });
     try fields.append(arena, .{ .key = "m_Keys", .value = key_seq });
@@ -461,6 +448,28 @@ fn dictionaryKeyPath(arena: A, key: *const model.Node) A.Error![]const u8 {
     return dictionary.keyBracket(arena, key);
 }
 
+fn planMapFields(arena: A, list: *std.ArrayList(Conflict), n: Nodes, skip_parallel: bool) Error!std.ArrayList(Field) {
+    var fields: std.ArrayList(Field) = .empty;
+    for ([_]?*const model.Node{ n.ours, n.theirs, n.base }) |optional| {
+        const map = optional orelse continue;
+        next_field: for (map.map) |entry| {
+            if (skip_parallel and (std.mem.eql(u8, entry.key, "m_Keys") or std.mem.eql(u8, entry.key, "m_Values"))) continue;
+            for (fields.items) |f| {
+                if (std.mem.eql(u8, f.key, entry.key)) continue :next_field;
+            }
+            const first_conflict = list.items.len;
+            const value = try planValue(arena, list, .{
+                .base = model.Node.get(n.base, entry.key),
+                .ours = model.Node.get(n.ours, entry.key),
+                .theirs = model.Node.get(n.theirs, entry.key),
+            }, false);
+            try fields.append(arena, .{ .key = entry.key, .value = value });
+            try prefixConflicts(arena, list, first_conflict, entry.key);
+        }
+    }
+    return fields;
+}
+
 fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, ordered_schema: bool) Error!*const Value {
     if (n.base == null and n.ours != null and n.theirs != null and n.ours.?.* == .seq and n.theirs.?.* == .seq) {
         return planValue(arena, list, .{ .base = try node(arena, .{ .seq = &.{} }), .ours = n.ours, .theirs = n.theirs }, ordered_schema);
@@ -471,20 +480,7 @@ fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, ordered_schema:
     if (eql(n.ours, n.theirs) or eql(n.base, n.theirs)) return alloc(arena, .{ .accepted = n.ours });
     if (eql(n.base, n.ours)) return alloc(arena, .{ .accepted = n.theirs });
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .map and n.ours.?.* == .map and n.theirs.?.* == .map) {
-        var fields: std.ArrayList(Field) = .empty;
-        inline for (.{ n.ours.?, n.theirs.?, n.base.? }) |map| for (map.map) |entry| {
-            var found = false;
-            for (fields.items) |f| {
-                if (std.mem.eql(u8, f.key, entry.key)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (found) continue;
-            const first_conflict = list.items.len;
-            try fields.append(arena, .{ .key = entry.key, .value = try planValue(arena, list, .{ .base = model.findValue(n.base.?.map, entry.key), .ours = model.findValue(n.ours.?.map, entry.key), .theirs = model.findValue(n.theirs.?.map, entry.key) }, false) });
-            try prefixConflicts(arena, list, first_conflict, entry.key);
-        };
+        var fields = try planMapFields(arena, list, n, false);
         return alloc(arena, .{ .map = try fields.toOwnedSlice(arena) });
     }
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .seq and n.ours.?.* == .seq and n.theirs.?.* == .seq) {
@@ -781,7 +777,10 @@ fn materializeValue(arena: A, value: *const Value, conflicts: []const Conflict, 
             for (fields) |f| {
                 if (try materializeValue(arena, f.value, conflicts, choices)) |v| try entries.append(arena, .{ .key = f.key, .value = @constCast(v) });
             }
-            break :blk try node(arena, .{ .map = try entries.toOwnedSlice(arena) });
+            const result = try node(arena, .{ .map = try entries.toOwnedSlice(arena) });
+            // Removing only a value in a delete/edit conflict would shift every following key.
+            if (dictionary.hasParallelFields(result) and dictionary.detect(null, result, null) == .malformed) return error.InvalidResolution;
+            break :blk result;
         },
         .sequence => |pieces| blk: {
             var items: std.ArrayList(*model.Node) = .empty;
@@ -982,6 +981,7 @@ test "value keyed collections stay unresolved when YAML is malformed" {
     const yaml = @import("merge_yaml.zig");
     const cases = [_][3][]const u8{
         .{ "[{key: a, value: 1}]", "[{key: a, value: 1}, {key: a, value: 2}]", "[{key: a, value: 1}]" },
+        .{ "{m_Keys: [a], m_Values: [1]}", "{m_Keys: [a, a], m_Values: [1, 2]}", "{m_Keys: [a], m_Values: [1]}" },
         .{ "{m_Keys: [a], m_Values: [1]}", "{m_Keys: [a, b], m_Values: [1]}", "{m_Keys: [a], m_Values: [1]}" },
     };
     for (cases) |sides| {

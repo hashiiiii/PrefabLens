@@ -1,5 +1,6 @@
 const std = @import("std");
 const binding = @import("merge_binding.zig");
+const dictionary = @import("merge_dictionary.zig");
 const merge_identity = @import("merge_identity.zig");
 const merge_order = @import("merge_order.zig");
 const merge_model = @import("merge_model.zig");
@@ -1268,7 +1269,9 @@ fn collectField(
         try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
 
     const collection_schema = binding.schema(component_owners.collection_state.?.context, document_id, property_path, .{ base_file, ours_file, theirs_file });
-    if ((hasSequence(nodes) or collection_schema.field != null or collection_schema.conflict) and merge_identity.sequenceKind(document_id.class_id, property_path) == null) {
+    // Independent array plans can assign a value edit to a different key after a reorder.
+    const parallel = dictionary.hasParallelFields(nodes.base) or dictionary.hasParallelFields(nodes.ours) or dictionary.hasParallelFields(nodes.theirs);
+    if ((hasSequence(nodes) or parallel or collection_schema.field != null or collection_schema.conflict) and merge_identity.sequenceKind(document_id.class_id, property_path) == null) {
         return binding.collect(arena, component_owners.collection_state.?, operations, atomic_operations, document_id, property_path, hierarchy_path, .{ .base = nodes.base, .ours = nodes.ours, .theirs = nodes.theirs }, .{ base_file, ours_file, theirs_file });
     }
     if (hasMap(nodes)) {

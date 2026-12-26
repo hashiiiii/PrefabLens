@@ -90,11 +90,17 @@ pub fn pairValue(item: *const model.Node, shape: Shape) ?*const model.Node {
     return model.findValue(item.map, fields.value);
 }
 
+pub fn hasParallelFields(node: ?*const model.Node) bool {
+    return model.Node.get(node, "m_Keys") != null and model.Node.get(node, "m_Values") != null;
+}
+
 fn parallelShape(node: *const model.Node) Detected {
     const keys = node.get("m_Keys") orelse return .none;
     const values = node.get("m_Values") orelse return .none;
-    if (keys.* != .seq or values.* != .seq) return .none;
-    if (keys.seq.len != values.seq.len) return .malformed;
+    if (keys.* != .seq or values.* != .seq or keys.seq.len != values.seq.len) return .malformed;
+    for (keys.seq, 0..) |key, i| {
+        for (keys.seq[0..i]) |previous| if (model.Node.eql(previous, key)) return .malformed;
+    }
     return .{ .shape = .parallel };
 }
 

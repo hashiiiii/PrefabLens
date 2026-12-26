@@ -169,14 +169,11 @@ const Index = struct {
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
             if (document.class_id != 4 and document.class_id != 224) continue;
-            const father = document.body.get("m_Father") orelse blk: {
-                const instance = self.strippedInstance(document) orelse return self.invalid("Missing parent reference.");
-                // Only a locally listed root has its parent recorded on the instance;
-                // other stripped transforms may be descendants inside the source prefab.
-                if (!parents.contains(document.file_id)) continue;
-                const modification = instance.body.get("m_Modification") orelse return self.invalid("Missing prefab modification.");
-                break :blk modification.get("m_TransformParent") orelse return self.invalid("Missing prefab parent reference.");
-            };
+            // Only a locally listed stripped root must appear in its parent's child list.
+            // An unlisted descendant still shares the instance's ancestry for cycle detection.
+            if (!parents.contains(document.file_id) and document.body.get("m_Father") == null and
+                self.strippedInstance(document) != null) continue;
+            const father = try self.hierarchyParent(document);
             if (father.* != .ref or father.ref.guid != null) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
             if (father.ref.file_id == 0) {
                 if (parents.contains(document.file_id)) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
@@ -186,6 +183,15 @@ const Index = struct {
             if (parent.class_id != 4 and parent.class_id != 224) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
             if (parents.get(document.file_id) != father.ref.file_id) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
         }
+    }
+
+    fn hierarchyParent(self: *const Index, transform: model.Document) merge_model.Error!*const model.Node {
+        self.subject(transform.file_id, "m_Father");
+        if (transform.body.get("m_Father")) |father| return father;
+        const instance = self.strippedInstance(transform) orelse return self.invalid("Missing parent reference.");
+        self.subject(instance.file_id, "m_Modification.m_TransformParent");
+        const modification = instance.body.get("m_Modification") orelse return self.invalid("Missing prefab modification.");
+        return modification.get("m_TransformParent") orelse self.invalid("Missing prefab parent reference.");
     }
 
     fn requireAcyclicHierarchy(self: *const Index) merge_model.Error!void {
@@ -198,11 +204,10 @@ const Index = struct {
             var path: std.AutoHashMapUnmanaged(i64, void) = .empty;
             var current: ?*const model.Document = document;
             while (current) |transform| {
-                self.subject(transform.file_id, "m_Father");
                 if (complete.contains(transform.file_id)) break;
+                const father = try self.hierarchyParent(transform.*);
                 const visited = try path.getOrPut(self.arena, transform.file_id);
                 if (visited.found_existing) return self.invalid("Parent hierarchy contains a cycle.");
-                const father = transform.body.get("m_Father") orelse break;
                 if (father.* != .ref or father.ref.guid != null) return self.invalid("Invalid parent reference.");
                 if (father.ref.file_id == 0) break;
                 const parent = self.documents.get(father.ref.file_id) orelse break;
@@ -520,4 +525,33 @@ test "semantic recheck: stripped transforms inherit fields from their source pre
     try testing.expectEqualStrings(prefab, try merge.finish(arena, &built.plan));
     const detached = try std.mem.replaceOwned(u8, arena, prefab, "m_PrefabInstance: {fileID: 4266200641933383501}", "m_PrefabInstance: {fileID: 0}");
     try testing.expectError(error.InvalidMerge, validate(arena, detached));
+}
+
+test "merge validation: stripped transforms cannot parent their own prefab instance indirectly" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const a = "--- !u!1001 &101\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: ";
+    const b = "--- !u!1001 &102\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: ";
+    const transforms =
+        "--- !u!4 &41 stripped\nTransform:\n" ++
+        "  m_CorrespondingSourceObject: {fileID: 4, guid: 11111111111111111111111111111111, type: 3}\n" ++
+        "  m_PrefabInstance: {fileID: 101}\n" ++
+        "--- !u!224 &42 stripped\nRectTransform:\n" ++
+        "  m_CorrespondingSourceObject: {fileID: 4, guid: 22222222222222222222222222222222, type: 3}\n" ++
+        "  m_PrefabInstance: {fileID: 102}\n";
+    const root = "{fileID: 0}\n";
+    const under_a = "{fileID: 41}\n";
+    const under_b = "{fileID: 42}\n";
+    const base = a ++ root ++ b ++ root ++ transforms;
+    const ours = a ++ under_b ++ b ++ root ++ transforms;
+    const theirs = a ++ root ++ b ++ under_a ++ transforms;
+    // Neither stripped transform is listed locally. Each branch is a legal nesting,
+    // but combining the two independent edits would leave neither instance at the root.
+    try validate(arena, ours);
+    try validate(arena, theirs);
+    try testing.expectError(error.InvalidMerge, merge.build(arena, base, ours, theirs));
+    const diagnostic = (try diagnose(arena, a ++ under_b ++ b ++ under_a ++ transforms)).?;
+    try testing.expectEqualStrings("Parent hierarchy contains a cycle.", diagnostic.message);
+    try testing.expectEqualStrings("m_Modification.m_TransformParent", diagnostic.property_path);
 }

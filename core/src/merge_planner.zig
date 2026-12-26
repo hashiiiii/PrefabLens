@@ -1167,6 +1167,7 @@ fn validateComponentOwners(
     for (file.documents) |*document| {
         const game_object = document.body.get("m_GameObject") orelse continue;
         if (game_object.* != .ref) return error.UnsupportedStructure;
+        if (merge_identity.standaloneScript(document.*) and !owners.contains(document.file_id)) continue;
         const owner = owners.get(document.file_id) orelse return error.UnsupportedStructure;
         if (owner != game_object.ref.file_id) return error.UnsupportedStructure;
     }

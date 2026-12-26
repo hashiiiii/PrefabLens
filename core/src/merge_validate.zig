@@ -1,5 +1,6 @@
 const std = @import("std");
 const merge = @import("merge.zig");
+const merge_identity = @import("merge_identity.zig");
 const merge_model = @import("merge_model.zig");
 const merge_test_support = @import("merge_test_support.zig");
 const model = @import("model.zig");
@@ -90,13 +91,25 @@ const Index = struct {
         }
     }
 
+    // Only a linked stripped document can inherit missing fields from a source prefab.
+    fn strippedInstance(self: *const Index, document: model.Document) ?*const model.Document {
+        if (!document.stripped) return null;
+        const source = model.Node.asRef(document.body.get("m_CorrespondingSourceObject")) orelse return null;
+        const link = model.Node.asRef(document.body.get("m_PrefabInstance")) orelse return null;
+        if (source.guid == null or source.file_id == 0 or link.guid != null or link.file_id == 0) return null;
+        const instance = self.documents.get(link.file_id) orelse return null;
+        return if (instance.class_id == 1001) instance else null;
+    }
+
     fn requireComponentOwnership(self: *const Index) merge_model.Error!void {
         var owners: std.AutoHashMapUnmanaged(i64, i64) = .empty;
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
             if (document.class_id != 1) continue;
-            const components = document.body.get("m_Component") orelse
+            const components = document.body.get("m_Component") orelse {
+                if (self.strippedInstance(document) != null) continue;
                 return self.invalid("Component membership and owner reference disagree.");
+            };
             if (components.* != .seq) return self.invalid("Component membership and owner reference disagree.");
             var transform_count: usize = 0;
             for (components.seq) |item| {
@@ -120,7 +133,9 @@ const Index = struct {
         }
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
+            if (merge_identity.standaloneScript(document) and !owners.contains(document.file_id)) continue;
             const game_object = document.body.get("m_GameObject") orelse {
+                if (self.strippedInstance(document) != null) continue;
                 if (document.class_id == 4 or document.class_id == 224) return self.invalid("Component membership and owner reference disagree.");
                 continue;
             };
@@ -136,8 +151,10 @@ const Index = struct {
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
             if (document.class_id != 4 and document.class_id != 224) continue;
-            const children = document.body.get("m_Children") orelse
+            const children = document.body.get("m_Children") orelse {
+                if (self.strippedInstance(document) != null) continue;
                 return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
+            };
             if (children.* != .seq) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
             for (children.seq) |item| {
                 if (item.* != .ref or item.ref.guid != null or item.ref.file_id == 0)
@@ -152,8 +169,14 @@ const Index = struct {
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
             if (document.class_id != 4 and document.class_id != 224) continue;
-            const father = document.body.get("m_Father") orelse
-                return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
+            const father = document.body.get("m_Father") orelse blk: {
+                const instance = self.strippedInstance(document) orelse return self.invalid("Missing parent reference.");
+                // Only a locally listed root has its parent recorded on the instance;
+                // other stripped transforms may be descendants inside the source prefab.
+                if (!parents.contains(document.file_id)) continue;
+                const modification = instance.body.get("m_Modification") orelse return self.invalid("Missing prefab modification.");
+                break :blk modification.get("m_TransformParent") orelse return self.invalid("Missing prefab parent reference.");
+            };
             if (father.* != .ref or father.ref.guid != null) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
             if (father.ref.file_id == 0) {
                 if (parents.contains(document.file_id)) return self.invalid("Parent and child lists disagree or reference an invalid Transform.");
@@ -472,4 +495,29 @@ test "merge validator: holds a GameObject addition with a duplicate file identif
 
     // Coverage cannot accept an unresolved Base-to-Theirs replay.
     try testing.expectError(error.UnsupportedStructure, merge.build(arena, base, base, theirs));
+}
+
+test "semantic recheck: standalone script assets may have a null GameObject" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const asset = "--- !u!114 &11400000\nMonoBehaviour:\n  m_GameObject: {fileID: 0}\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  weights: [1, 2]\n";
+    // A schema edit elsewhere can bring all three identical blobs into the strategy.
+    try testing.expect(try merge.needsSemanticReview(arena, asset));
+    const built = try merge.buildWithContext(arena, asset, asset, asset, .{ .require_script_schema = true });
+    try testing.expectEqualStrings(asset, try merge.finish(arena, &built.plan));
+    try testing.expectError(error.InvalidMerge, validate(arena, "--- !u!54 &1\nRigidbody:\n  m_GameObject: {fileID: 0}\n"));
+}
+
+test "semantic recheck: stripped transforms inherit fields from their source prefab" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefab = @embedFile("testdata/plane_before.prefab");
+    // The stripped child is listed by a local parent but has no local owner or father fields.
+    try testing.expect(try merge.needsSemanticReview(arena, prefab));
+    const built = try merge.buildWithContext(arena, prefab, prefab, prefab, .{ .require_script_schema = true });
+    try testing.expectEqualStrings(prefab, try merge.finish(arena, &built.plan));
+    const detached = try std.mem.replaceOwned(u8, arena, prefab, "m_PrefabInstance: {fileID: 4266200641933383501}", "m_PrefabInstance: {fileID: 0}");
+    try testing.expectError(error.InvalidMerge, validate(arena, detached));
 }

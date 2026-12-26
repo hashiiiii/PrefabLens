@@ -835,9 +835,30 @@ test "source replacement cannot inherit edits to the previous script or prefab" 
     }
 }
 
+test "component additions keep their source position before another owner or SceneRoots" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const first = @embedFile("testdata/merge/component-add/base.prefab");
+    const first_added = @embedFile("testdata/merge/component-add/theirs.prefab");
+    const second = "--- !u!1 &2\nGameObject:\n  m_Component:\n  - component: {fileID: 5}\n";
+    const transform = "--- !u!4 &5\nTransform:\n  m_GameObject: {fileID: 2}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
+    const second_added = second ++ "  - component: {fileID: 50}\n" ++ transform ++ "--- !u!50 &50\nRigidbody2D:\n  m_GameObject: {fileID: 2}\n";
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n  - {fileID: 4}\n  - {fileID: 5}\n";
+    const base = first ++ second ++ transform ++ roots;
+    const a = first_added ++ second ++ transform ++ roots;
+    const b = first ++ second_added ++ roots;
+    // Unity serializes components next to their owner. Appending them at EOF
+    // breaks byte-for-byte replay even when no two edits share an owner.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        const built = try build(arena, base, ours, theirs);
+        try testing.expectEqualStrings(first_added ++ second_added ++ roots, try finishForPath(arena, &built.plan, "Owners.unity"));
+    }
+}
+
 test "component document custom resolution keeps its owner membership" {
     const support = @import("merge_test_support.zig");
-    const fixture = support.load("component-delete-edit", true);
+    const fixture = comptime support.load("component-delete-edit", true);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -859,6 +880,14 @@ test "component document custom resolution keeps its owner membership" {
     try testing.expect(supportsCustomResolution(&built.plan, component.id));
     try resolve(arena, &built.plan, component.id, .{ .custom = corrected });
     try testing.expectEqualStrings(expected, try finish(arena, &built.plan));
+
+    // The last line has no newline, but the insertion is *before* SceneRoots.
+    // Inferring the prefix from EOF would introduce a stray blank line here.
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n  - {fileID: 4}";
+    var scene = try build(arena, fixture.base ++ roots, fixture.ours ++ roots, fixture.theirs ++ roots);
+    const body = support.findOperationByKind(&scene.plan, .component).?;
+    try resolve(arena, &scene.plan, body.id, .{ .custom = corrected });
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, roots }), try finishForPath(arena, &scene.plan, "Owner.unity"));
 }
 
 test "component document custom resolution can be edited again and reversed" {

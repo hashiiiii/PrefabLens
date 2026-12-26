@@ -1388,22 +1388,11 @@ fn appendDocumentPatch(
             .order = operation.id,
         });
     }
-    if (custom_bytes) |value| {
-        const insertion_side = customComponentInsertionSide(plan, operation) orelse
-            return error.InvalidMerge;
-        return patches.append(arena, .{
-            .span = .{ .start = plan.ours.bytes.len, .end = plan.ours.bytes.len },
-            .line_ending = plan.ours.lineEndingAt(plan.ours.bytes.len),
-            .replacement = value,
-            .atomic_id = operation.atomic_id,
-            .change = .insert_document,
-            .order = documentInsertionOrder(plan, operation, insertion_side),
-        });
-    }
-    const inserted = selected orelse return;
+    const inserted = custom_bytes orelse if (selected) |value| value.bytes else return;
     const selected_side = switch (operation.resolution) {
         .take => |side| side,
-        .unresolved, .remove, .custom => return error.InvalidResolution,
+        .custom => customComponentInsertionSide(plan, operation) orelse return error.InvalidMerge,
+        .unresolved, .remove => return error.InvalidResolution,
     };
     // A partial merge can insert Base bytes beside Theirs additions, so use one document order.
     const insertion_side: merge_model.Side = if (selected_side == .base and
@@ -1411,14 +1400,13 @@ fn appendDocumentPatch(
         .theirs
     else
         selected_side;
-    const insert_at = if (operation.kind == .document or operation.kind == .game_object)
-        documentInsertionOffset(plan, operation, insertion_side)
-    else
-        plan.ours.bytes.len;
+    // Components can precede the next GameObject or SceneRoots. The same
+    // anchor is required for replay, a selected side and a custom edit.
+    const insert_at = documentInsertionOffset(plan, operation, insertion_side);
     try patches.append(arena, .{
         .span = .{ .start = insert_at, .end = insert_at },
         .line_ending = plan.ours.lineEndingAt(insert_at),
-        .replacement = inserted.bytes,
+        .replacement = inserted,
         .atomic_id = operation.atomic_id,
         .change = .insert_document,
         .order = documentInsertionOrder(plan, operation, insertion_side),
@@ -1433,14 +1421,9 @@ fn completeCustomDocument(
 ) merge_model.Error![]const u8 {
     const destination_ending = documentLineEnding(plan, operation);
     const normalized = try normalizeCustomDocument(arena, value, destination_ending);
-    const ours_ending = trailingLineEnding(plan.ours.bytes);
-    const needs_prefix = operation.values.ours == null and plan.ours.bytes.len != 0 and ours_ending == null;
-    const needs_suffix = trailingLineEnding(normalized) == null and destination_ending.len != 0 and
-        customDocumentHasBoundary(plan, operation);
-    if (!needs_prefix and !needs_suffix) return normalized;
-    const prefix = if (needs_prefix) destination_ending else "";
-    const suffix = if (needs_suffix) destination_ending else "";
-    return std.mem.concat(arena, u8, &.{ prefix, normalized, suffix });
+    // Only applyPatches knows the actual prefix at the insertion point.
+    if (trailingLineEnding(normalized) != null or !customDocumentHasBoundary(plan, operation)) return normalized;
+    return std.mem.concat(arena, u8, &.{ normalized, destination_ending });
 }
 
 fn normalizeCustomDocument(

@@ -19,12 +19,7 @@ export type PrefetchRequest = {
 export type BackgroundRequest = SemanticDiffRequest | PrefetchRequest;
 
 export type BackgroundError =
-  | "access-token-missing"
-  | "auth-failed"
-  | "rate-limited"
-  | "fetch-failed"
-  | "diff-failed"
-  | "not-unity-yaml";
+  "access-token-missing" | "auth-failed" | "rate-limited" | "fetch-failed" | "diff-failed" | "not-unity-yaml";
 
 export type AuthError = Extract<BackgroundError, "access-token-missing" | "auth-failed">;
 
@@ -52,8 +47,7 @@ export type GuidResolvedPush = {
 };
 
 export type SemanticDiffEvent =
-  | { type: "response"; response: SemanticDiffResponse }
-  | { type: "resolution"; message: GuidResolvedPush };
+  { type: "response"; response: SemanticDiffResponse } | { type: "resolution"; message: GuidResolvedPush };
 
 export type MessengerGateway = {
   semanticDiff(req: SemanticDiffRequest): Promise<SemanticDiffResponse>;

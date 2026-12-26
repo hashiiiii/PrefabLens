@@ -1162,3 +1162,39 @@ test "document-level parallel fields reject independent edits to the same dictio
     const unrelated = try build(arena, base, ours, base ++ "  version: 2\n");
     try testing.expectEqualStrings(ours ++ "  version: 2\n", try finish(arena, &unrelated.plan));
 }
+
+test "joint deletions preserve the last block mapping rather than emitting YAML null" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!21 &21\r\nMaterial:\r\n  m_Name: Sample\r\n  stringTagMap:";
+    const comment = " # keep\r\n";
+    const a = "    RenderType: Opaque\r\n";
+    const b = "    Queue: Geometry\r\n";
+    const tail = "  m_ShaderKeywords:\r\n";
+    const base = head ++ comment ++ a ++ b ++ tail;
+    const ours = head ++ comment ++ a ++ tail;
+    const theirs = head ++ comment ++ b ++ tail;
+    // The parser also represents blank YAML as an empty map, so compare actual bytes.
+    inline for (.{ .{ ours, theirs }, .{ theirs, ours } }) |sides| {
+        const built = try build(arena, base, sides[0], sides[1]);
+        try testing.expectEqualStrings(head ++ " {}" ++ comment ++ tail, try finish(arena, &built.plan));
+    }
+
+    // An insertion can share the removed entry's boundary without emptying the map.
+    const added = "    Custom: Hello\r\n";
+    const retained = try build(arena, base, ours, head ++ comment ++ b ++ added ++ tail);
+    try testing.expectEqualStrings(head ++ comment ++ added ++ tail, try finish(arena, &retained.plan));
+}
+
+test "the last field in a nested mapping may be removed by a collection binding" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const parent = "--- !u!114 &1\nMonoBehaviour:\n  stats:\n    config:";
+    const a = "      values: [1, 2]\n";
+    const b = "      score: 4\n";
+    // Collection removals are materialized after ordinary fields, including in review mode.
+    const built = try buildForReview(arena, parent ++ "\n" ++ a ++ b, parent ++ "\n" ++ a, parent ++ "\n" ++ b, .{});
+    try testing.expectEqualStrings(parent ++ " {}\n", try finish(arena, &built.plan));
+}

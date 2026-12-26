@@ -46,6 +46,14 @@ pub fn rejectDuplicateDocuments(
 
 pub const ComponentOwnerIndex = std.AutoHashMapUnmanaged(i64, i64);
 
+// ScriptableObjects share class ID 114 with attached MonoBehaviours, but
+// their explicitly null GameObject does not name a component owner.
+pub fn standaloneScript(document: model.Document) bool {
+    if (document.class_id != 114) return false;
+    const owner = model.Node.asRef(document.body.get("m_GameObject")) orelse return false;
+    return owner.guid == null and owner.file_id == 0;
+}
+
 pub fn componentOwners(
     arena: std.mem.Allocator,
     documents: []const model.Document,

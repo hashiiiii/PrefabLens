@@ -1720,11 +1720,6 @@ fn collectPrefabItemMapFields(
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
 ) merge_model.Error!void {
-    // The document itself has no field span for a collection binding. Only
-    // decompose its parallel arrays when the pair can be taken from one side.
-    if (parent_path.len == 0 and hasParallelFields(nodes) and
-        !equalParallelFields(nodes.base, nodes.ours) and !equalParallelFields(nodes.base, nodes.theirs) and
-        !equalParallelFields(nodes.ours, nodes.theirs)) return error.UnsupportedStructure;
     const base_entries = mapEntries(nodes.base);
     const ours_entries = mapEntries(nodes.ours);
     const theirs_entries = mapEntries(nodes.theirs);

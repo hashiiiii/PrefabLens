@@ -1,5 +1,7 @@
 name: PR issue gate
 
+# .github/policies/pr-issue-gate.json only permits this locked, metadata-only
+# workflow. The app token must never be exposed to a checkout of the PR.
 on:
   pull_request_target:
     types: [opened, reopened, ready_for_review, edited]
@@ -36,6 +38,10 @@ jobs:
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # The same app can publish releases. This gate only reads linked
+          # issues and writes PR comments and draft state in this repository.
+          permission-issues: read
+          permission-pull-requests: write
       - name: Enforce issue-first flow
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -48,6 +54,8 @@ jobs:
           # One query answers everything: the PR's own labels (maintainer
           # escape hatch for trivial fixes), the labels of every issue the
           # body closes, and the draft state the enforcement step needs.
+          # GraphQL, not the shell, must expand the variables supplied through -F.
+          # shellcheck disable=SC2016
           data=$(gh api graphql -F owner="$owner" -F name="$name" \
             -F number="$PR_NUMBER" -f query='
             query($owner: String!, $name: String!, $number: Int!) {
@@ -116,6 +124,7 @@ jobs:
           fi
 
           if [ "$(jq -r '.data.repository.pullRequest.isDraft' <<<"$data")" = "false" ]; then
+            # shellcheck disable=SC2016
             gh api graphql \
               -F id="$(jq -r '.data.repository.pullRequest.id' <<<"$data")" \
               -f query='

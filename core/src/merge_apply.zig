@@ -8,15 +8,18 @@ const merge_yaml = @import("merge_yaml.zig");
 
 const testing = std.testing;
 
+const Field = struct { document: merge_model.DocumentId, path: []const u8 };
+
 pub const Patch = struct {
     span: source.Span,
     replacement: []const u8,
     atomic_id: merge_model.AtomicId,
     order: usize = 0,
-    insertion: union(enum) {
+    change: union(enum) {
         none,
-        field: struct { document: merge_model.DocumentId, path: []const u8 },
-        document,
+        insert_field: Field,
+        remove_field: Field,
+        insert_document,
     } = .none,
     line_ending: ?[]const u8 = null,
 };
@@ -40,7 +43,7 @@ pub fn applyPatches(
             if (a.span.start == a.span.end) {
                 // Close the current mapping before starting another document. Field byte
                 // offsets and document indices are only comparable within their own group.
-                if ((a.insertion == .document) != (b.insertion == .document)) return a.insertion != .document;
+                if ((a.change == .insert_document) != (b.change == .insert_document)) return a.change != .insert_document;
                 if (a.order != b.order) return a.order < b.order;
             }
             if (a.atomic_id != b.atomic_id) return a.atomic_id < b.atomic_id;
@@ -85,8 +88,8 @@ pub fn validatedPartial(arena: std.mem.Allocator, plan: *const merge_model.Merge
     try @import("merge_validate.zig").validateParsed(arena, parsed);
     // Well-formed YAML alone cannot prove that an inserted key stayed on its owner.
     for (patches) |patch| {
-        if (patch.insertion != .field) continue;
-        const field = patch.insertion.field;
+        if (patch.change != .insert_field) continue;
+        const field = patch.change.insert_field;
         const owner = findDocument(parsed, field.document) orelse return error.InvalidMerge;
         const parent = try fieldParent(owner.body, field.path);
         if (parent.get(fieldName(field.path)) == null) return error.InvalidMerge;
@@ -143,20 +146,59 @@ fn resolvedPatches(
             }
         }
         if (try @import("merge_binding.zig").replacement(arena, plan, collection, require_all)) |replacement| {
+            const field = Field{ .document = collection.identity.document, .path = collection.identity.property_path };
             try patches.append(arena, .{
                 .span = replacement.span,
                 .replacement = replacement.bytes,
                 .atomic_id = 0,
                 .order = @import("merge_binding.zig").patchOrder(plan, collection),
-                .insertion = if (collection.original == null)
-                    .{ .field = .{ .document = collection.identity.document, .path = collection.identity.property_path } }
+                .change = if (collection.original == null)
+                    .{ .insert_field = field }
+                else if (replacement.bytes.len == 0)
+                    .{ .remove_field = field }
                 else
                     .none,
                 .line_ending = if (collection.original == null) plan.ours.lineEndingAt(replacement.span.start) else null,
             });
         }
     }
+    try preserveEmptyMappings(arena, plan.ours, &patches);
     return patches.items;
+}
+
+// Count only applied changes, including collection bindings. A bare parent key
+// means YAML null, but writing {} too early would hide a concurrent insertion.
+fn preserveEmptyMappings(arena: std.mem.Allocator, file: source.ParsedFile, patches: *std.ArrayList(Patch)) merge_model.Error!void {
+    var sizes: std.AutoHashMapUnmanaged(*const model.Node, usize) = .empty;
+    for (patches.items) |patch| {
+        const field = switch (patch.change) {
+            .insert_field, .remove_field => |field| field,
+            else => continue,
+        };
+        if (std.mem.indexOfScalar(u8, field.path, '.') == null) continue;
+        const doc = findDocument(file, field.document) orelse return error.InvalidMerge;
+        const parent = try fieldParent(doc.body, field.path);
+        if (parent.* != .map) return error.InvalidMerge;
+        const size = try sizes.getOrPut(arena, parent);
+        if (!size.found_existing) size.value_ptr.* = parent.map.len;
+        if (patch.change == .insert_field) {
+            size.value_ptr.* += 1;
+        } else {
+            if (size.value_ptr.* == 0) return error.InvalidMerge;
+            size.value_ptr.* -= 1;
+        }
+    }
+    var it = sizes.iterator();
+    while (it.next()) |size| {
+        if (size.value_ptr.* != 0) continue;
+        const entry = file.entry_spans.get(size.key_ptr.*) orelse return error.UnsupportedStructure;
+        const colon = std.mem.indexOfScalarPos(u8, file.bytes[0..entry.whole.end], entry.key.end, ':') orelse return error.InvalidMerge;
+        try patches.append(arena, .{
+            .span = .{ .start = colon + 1, .end = colon + 1 },
+            .replacement = " {}",
+            .atomic_id = 0,
+        });
+    }
 }
 
 fn reviewCollectionPreview(
@@ -226,6 +268,7 @@ fn appendPatch(
         const node = ours.node orelse return error.InvalidMerge;
         return patches.append(arena, .{
             .span = plan.ours.completeEntrySpan(node) orelse return error.UnsupportedStructure,
+            .change = .{ .remove_field = .{ .document = operation.identity.document, .path = operation.property_path } },
             .replacement = "",
             .atomic_id = operation.atomic_id,
             .order = operation.id,
@@ -289,7 +332,7 @@ fn appendPatch(
         .replacement = inserted,
         .atomic_id = operation.atomic_id,
         .order = entry.whole.start,
-        .insertion = .{ .field = .{ .document = operation.identity.document, .path = operation.property_path } },
+        .change = .{ .insert_field = .{ .document = operation.identity.document, .path = operation.property_path } },
     });
 }
 
@@ -1353,7 +1396,7 @@ fn appendDocumentPatch(
             .line_ending = plan.ours.lineEndingAt(plan.ours.bytes.len),
             .replacement = value,
             .atomic_id = operation.atomic_id,
-            .insertion = .document,
+            .change = .insert_document,
             .order = documentInsertionOrder(plan, operation, insertion_side),
         });
     }
@@ -1377,7 +1420,7 @@ fn appendDocumentPatch(
         .line_ending = plan.ours.lineEndingAt(insert_at),
         .replacement = inserted.bytes,
         .atomic_id = operation.atomic_id,
-        .insertion = .document,
+        .change = .insert_document,
         .order = documentInsertionOrder(plan, operation, insertion_side),
     });
 }

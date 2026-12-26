@@ -59,6 +59,13 @@ const Physics = struct {
     }
 };
 
+const IdSet = std.AutoHashMapUnmanaged(i64, void);
+
+fn managedId(node: *const model.Node) ?i64 {
+    const value = model.Node.asScalar(node.get("rid")) orelse return null;
+    return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
 const Index = struct {
     arena: std.mem.Allocator,
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
@@ -99,7 +106,22 @@ const Index = struct {
     fn requireInternalReferences(self: *const Index) merge_model.Error!void {
         for (self.all_documents) |document| {
             self.subject(document.file_id, "");
-            try self.requireNodeReferences(document.body, "");
+            // IDs belong to the host, not the file. Collect them first because
+            // serialized objects can refer to later entries or to themselves.
+            var ids: IdSet = .empty;
+            const registry = merge_identity.managedRefIds(document);
+            if (registry) |entries| {
+                self.subject(document.file_id, "references.RefIds");
+                if (entries.* != .seq) return self.invalid("Invalid managed reference registry.");
+                for (entries.seq) |item| {
+                    const id = managedId(item) orelse return self.invalid("Invalid managed reference ID.");
+                    if ((try ids.getOrPut(self.arena, id)).found_existing) {
+                        if (self.diagnostic) |diagnostic| diagnostic.related_id = id;
+                        return self.invalid("Duplicate managed reference ID.");
+                    }
+                }
+            }
+            try self.requireNodeReferences(document.body, "", if (registry != null) &ids else null);
         }
     }
 
@@ -107,6 +129,7 @@ const Index = struct {
         self: *const Index,
         node: *const model.Node,
         path: []const u8,
+        managed: ?*const IdSet,
     ) merge_model.Error!void {
         switch (node.*) {
             .ref => |reference| {
@@ -120,8 +143,28 @@ const Index = struct {
                     return self.invalid("Reference target is missing.");
                 }
             },
-            .map => |entries| for (entries) |entry| try self.requireNodeReferences(entry.value, if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key })),
-            .seq => |items| for (items, 0..) |item, index| try self.requireNodeReferences(item, if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index })),
+            .map => |entries| {
+                // Only singleton rid mappings are links. Unity reserves -2 for
+                // null and -1 for unknown; zero is a valid object ID.
+                if (managed != null and entries.len == 1 and std.mem.eql(u8, entries[0].key, "rid")) {
+                    const id = managedId(node) orelse return self.invalid("Invalid managed reference ID.");
+                    if (id != -2 and id != -1 and !managed.?.contains(id)) {
+                        if (self.diagnostic) |diagnostic| {
+                            diagnostic.property_path = path;
+                            diagnostic.related_id = id;
+                        }
+                        return self.invalid("Managed reference target is missing.");
+                    }
+                }
+                for (entries) |entry| {
+                    const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
+                    try self.requireNodeReferences(entry.value, child, managed);
+                }
+            },
+            .seq => |items| for (items, 0..) |item, index| {
+                const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index });
+                try self.requireNodeReferences(item, child, managed);
+            },
             .scalar => {},
         }
     }
@@ -226,27 +269,58 @@ const Index = struct {
         }
     }
 
+    // A prefab instance owns its root. Stripped transforms are proxies for
+    // objects in the source prefab, not independent roots of this file.
+    fn rootProperty(document: model.Document) ?[]const u8 {
+        if (document.stripped) return null;
+        const parent = switch (document.class_id) {
+            4, 224 => document.body.get("m_Father"),
+            1001 => model.Node.get(document.body.get("m_Modification"), "m_TransformParent"),
+            else => return null,
+        };
+        const reference = model.Node.asRef(parent) orelse return null;
+        if (reference.file_id != 0 or reference.guid != null) return null;
+        return if (document.class_id == 1001) "m_Modification.m_TransformParent" else "m_Father";
+    }
+
     fn requireSinglePrefabRoot(self: *const Index) merge_model.Error!void {
         var root: ?i64 = null;
         for (self.all_documents) |document| {
-            // A variant inherits its root through the instance. Its stripped
-            // Transform records are references, not additional local roots.
-            if (document.stripped) continue;
-            const transform = document.class_id == 4 or document.class_id == 224;
-            const parent = if (transform)
-                document.body.get("m_Father")
-            else if (document.class_id == 1001)
-                (document.body.get("m_Modification") orelse continue).get("m_TransformParent")
-            else
-                continue;
-            const reference = model.Node.asRef(parent) orelse continue;
-            if (reference.file_id != 0 or reference.guid != null) continue;
+            const property = rootProperty(document) orelse continue;
             if (root) |previous| {
-                self.subject(document.file_id, if (transform) "m_Father" else "m_Modification.m_TransformParent");
+                self.subject(document.file_id, property);
                 if (self.diagnostic) |diagnostic| diagnostic.related_id = previous;
                 return self.invalid("Multiple roots in a prefab.");
             }
             root = document.file_id;
+        }
+    }
+
+    fn requireSceneRoots(self: *const Index) merge_model.Error!void {
+        var roots: ?*const model.Node = null;
+        for (self.all_documents) |document| {
+            if (document.class_id != 1660057539) continue;
+            self.subject(document.file_id, "m_Roots");
+            if (roots != null) return self.invalid("Multiple SceneRoots documents.");
+            roots = document.body.get("m_Roots") orelse return self.invalid("Missing scene root list.");
+        }
+        // Older scenes store the order on each transform instead.
+        const list = roots orelse return;
+        if (list.* != .seq) return self.invalid("Invalid scene root list.");
+        var listed: IdSet = .empty;
+        for (list.seq) |item| {
+            const reference = model.Node.asRef(item) orelse return self.invalid("Invalid scene root reference.");
+            const id = reference.file_id;
+            if (self.diagnostic) |diagnostic| diagnostic.related_id = id;
+            if (reference.guid != null or id == 0) return self.invalid("Invalid scene root reference.");
+            const root = self.documents.get(id) orelse return self.invalid("Missing scene root.");
+            if (rootProperty(root.*) == null) return self.invalid("Scene root list contains a non-root object.");
+            if ((try listed.getOrPut(self.arena, id)).found_existing) return self.invalid("Duplicate scene root.");
+        }
+        for (self.all_documents) |document| {
+            if (rootProperty(document) == null or listed.contains(document.file_id)) continue;
+            if (self.diagnostic) |diagnostic| diagnostic.related_id = document.file_id;
+            return self.invalid("Scene root is missing from the root list.");
         }
     }
 
@@ -319,6 +393,7 @@ fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFil
     try index.requireComponentOwnership();
     try index.requireBidirectionalHierarchy();
     if (std.ascii.endsWithIgnoreCase(path, ".prefab")) try index.requireSinglePrefabRoot();
+    try index.requireSceneRoots();
     try index.requireAcyclicHierarchy();
     try index.requireInternalReferences();
 }
@@ -333,6 +408,79 @@ test "merge validation: a missing reference identifies its editable property" {
     try testing.expectEqual(@as(?i64, 99), diagnostic.related_id);
     try testing.expectEqualStrings("target", diagnostic.property_path);
     try testing.expect(try diagnose(arena, "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 0}\n", "") == null);
+}
+
+test "managed references cannot outlive a registry entry or the registry itself" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const host = "--- !u!114 &1\nMonoBehaviour:\n  m_Name: Host\n";
+    const registry = "  references:\n    version: 2\n    RefIds:\n    - rid: -2\n      type: {class: , ns: , asm: }\n";
+    const item = "    - rid: 123\n      type: {class: Item, ns: , asm: Assembly-CSharp}\n      data:\n        value: 1\n";
+    const base = host ++ "  first: {rid: 123}\n  second: {rid: -2}\n" ++ registry ++ item;
+    const cleared = host ++ "  first: {rid: -2}\n  second: {rid: -2}\n" ++ registry;
+    const shared = host ++ "  first: {rid: 123}\n  second: {rid: 123}\n" ++ registry ++ item;
+    const extra = host ++ "  alias: {rid: 123}\n  first: {rid: 123}\n  second: {rid: -2}\n" ++ registry ++ item;
+
+    // Unity loads the new alias as null if the other branch deletes the last copy of its data.
+    try validate(arena, cleared);
+    try validate(arena, shared);
+    try testing.expectError(error.InvalidMerge, merge.build(arena, base, cleared, shared));
+    try testing.expectError(error.InvalidMerge, merge.build(arena, base, shared, cleared));
+    const conflict = try merge.build(arena, base, host, extra);
+    try testing.expectEqual(@as(usize, 1), conflict.plan.unresolvedCount());
+    const clean = try merge.build(arena, base, base, host);
+    try testing.expectEqualStrings(host, try merge.finishForPath(arena, &clean.plan, "Host.asset"));
+
+    const renamed = "--- !u!114 &1\nMonoBehaviour:\n  m_Name: Renamed\n";
+    const added = try merge.build(arena, host, renamed, base);
+    try testing.expectEqualStrings(renamed ++ "  first: {rid: 123}\n  second: {rid: -2}\n" ++ registry ++ item, try merge.finish(arena, &added.plan));
+}
+
+test "managed references resolve within one host, including links in registry data" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const registry = "  references:\n    version: 2\n    RefIds:\n";
+    const a = "--- !u!114 &1\nMonoBehaviour:\n  items: [{rid: 0}, {rid: -2}]\n" ++ registry;
+    const b = "--- !u!114 &2\nMonoBehaviour:\n  item: {rid: 9}\n" ++ registry;
+    const first = "    - rid: 0\n      data:\n        next: {rid: 9}\n";
+    const last = "    - rid: 9\n      data:\n        next: {rid: 9}\n";
+
+    // Forward links and cycles are legal. A second host cannot supply a missing target.
+    try validate(arena, a ++ first ++ last ++ b ++ last);
+    try validate(arena, "--- !u!114 &3\nMonoBehaviour:\n  custom: {rid: 9}\n");
+    try testing.expectError(error.InvalidMerge, validate(arena, a ++ first ++ last ++ last));
+    const diagnostic = (try diagnose(arena, a ++ first ++ b ++ last, "")).?;
+    try testing.expectEqual(@as(?i64, 1), diagnostic.file_id);
+    try testing.expectEqual(@as(?i64, 9), diagnostic.related_id);
+    try testing.expectEqualStrings("references.RefIds[0].data.next", diagnostic.property_path);
+}
+
+test "a scene cannot place a promoted child at both ends of the root list" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const parent = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n" ++
+        "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n  m_Children:";
+    const child = "--- !u!1 &2\nGameObject:\n  m_Component:\n  - component: {fileID: 5}\n" ++
+        "--- !u!224 &5\nRectTransform:\n  m_GameObject: {fileID: 2}\n  m_Children: []\n  m_Father: ";
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n";
+    const a = "  - {fileID: 4}\n";
+    const b = "  - {fileID: 5}\n";
+    const nested = parent ++ "\n" ++ b ++ child ++ "{fileID: 4}\n" ++ roots;
+    const promoted = parent ++ " []\n" ++ child ++ "{fileID: 0}\n" ++ roots;
+    const base = nested ++ a;
+    const first = promoted ++ b ++ a;
+    const last = promoted ++ a ++ b;
+
+    // Both branches agree on the parent, but the array insertions disagree on placement.
+    try validate(arena, base);
+    try validate(arena, first);
+    try validate(arena, last);
+    try testing.expectError(error.InvalidMerge, merge.build(arena, base, first, last));
+    try testing.expectError(error.InvalidMerge, validate(arena, nested ++ a ++ b));
+    try testing.expectError(error.InvalidMerge, validate(arena, promoted ++ a));
 }
 
 test "merge planner: groups both parent lists with the child father" {
@@ -637,7 +785,11 @@ test "prefab roots include variants but not stripped proxies or nested instances
     try validateForPath(arena, root ++ variant, "Multi.unity");
     try testing.expectError(error.InvalidMerge, validateForPath(arena, root ++ variant, "Multi.PREFAB"));
     try validateForPath(arena, root ++ instance ++ "{fileID: 4}\n", "Nested.prefab");
-    try validateForPath(arena, variant ++ "--- !u!4 &20 stripped\nTransform:\n  m_CorrespondingSourceObject: {fileID: 4100, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  m_PrefabInstance: {fileID: 8}\n", "Variant.prefab");
+    const proxy = "--- !u!4 &20 stripped\nTransform:\n  m_CorrespondingSourceObject: {fileID: 4100, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  m_PrefabInstance: {fileID: 8}\n";
+    try validateForPath(arena, variant ++ proxy, "Variant.prefab");
+    // Unity lists the instance, not a separate root for each proxy.
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n  - {fileID: 4}\n  - {fileID: 8}\n";
+    try validateForPath(arena, root ++ variant ++ proxy ++ roots, "Multi.unity");
 }
 
 test "one GameObject can combine colliders but cannot mix physics families or bodies" {

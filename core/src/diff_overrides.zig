@@ -112,8 +112,20 @@ fn makeOverride(arena: std.mem.Allocator, property_path: []const u8, status: Sta
     };
 }
 
+pub fn sourceChanged(before: *const model.Document, after: *const model.Document) bool {
+    return !nodeEqlOpt(before.body.get("m_SourcePrefab"), after.body.get("m_SourcePrefab"));
+}
+
 pub fn diffOverrides(arena: std.mem.Allocator, before_doc: ?*const model.Document, after_doc: *const model.Document) ![]model.OverrideDiff {
     var out: std.ArrayList(model.OverrideDiff) = .empty;
+    if (before_doc) |before| {
+        if (sourceChanged(before, after_doc)) {
+            const old_source = before.body.get("m_SourcePrefab");
+            const new_source = after_doc.body.get("m_SourcePrefab");
+            const status: Status = if (old_source == null) .added else if (new_source == null) .removed else .modified;
+            try out.append(arena, try makeOverride(arena, "m_SourcePrefab", status, old_source, new_source));
+        }
+    }
     const after_mods = try collectMods(arena, after_doc);
     const before_mods: []Mod = if (before_doc) |bd| try collectMods(arena, bd) else &.{};
 

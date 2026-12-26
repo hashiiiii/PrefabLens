@@ -117,12 +117,15 @@ fn expandNode(ctx: *Ctx, node: *model.ObjectDiff, docs: *std.AutoHashMap(i64, *m
 fn expandModified(ctx: *Ctx, node: *model.ObjectDiff, depth: usize) !void {
     const guid = node.source_guid orelse return;
     if (depth >= model.max_prefab_nesting or inChain(ctx, guid)) return;
+    const before_inst = documentById(ctx.fd.before, node.file_id) orelse return;
+    const after_inst = documentById(ctx.fd.after, node.file_id) orelse return;
+    // Expansion applies both sets of overrides to a single source. For a
+    // replacement, keep the reference change and the original override rows.
+    if (diff_overrides.sourceChanged(before_inst, after_inst)) return;
     const bytes = ctx.assets.get(guid) orelse {
         try ctx.needed.put(ctx.arena, guid, .after);
         return;
     };
-    const before_inst = documentById(ctx.fd.before, node.file_id) orelse return;
-    const after_inst = documentById(ctx.fd.after, node.file_id) orelse return;
     const src_before = parser.parse(ctx.arena, bytes) catch |err| switch (err) {
         error.NestingTooDeep => return,
         error.OutOfMemory => return error.OutOfMemory,

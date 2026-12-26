@@ -13,6 +13,11 @@ pub const Patch = struct {
     replacement: []const u8,
     atomic_id: merge_model.AtomicId,
     order: usize = 0,
+    insertion: union(enum) {
+        none,
+        field: struct { document: merge_model.DocumentId, path: []const u8 },
+        document,
+    } = .none,
     line_ending: ?[]const u8 = null,
 };
 
@@ -32,7 +37,12 @@ pub fn applyPatches(
         fn lessThan(_: void, a: Patch, b: Patch) bool {
             if (a.span.start != b.span.start) return a.span.start < b.span.start;
             if (a.span.end != b.span.end) return a.span.end < b.span.end;
-            if (a.span.start == a.span.end and a.order != b.order) return a.order < b.order;
+            if (a.span.start == a.span.end) {
+                // Close the current mapping before starting another document. Field byte
+                // offsets and document indices are only comparable within their own group.
+                if ((a.insertion == .document) != (b.insertion == .document)) return a.insertion != .document;
+                if (a.order != b.order) return a.order < b.order;
+            }
             if (a.atomic_id != b.atomic_id) return a.atomic_id < b.atomic_id;
             return a.order < b.order;
         }
@@ -64,6 +74,31 @@ pub fn applyResolved(
     plan: *const merge_model.MergePlan,
     require_all: bool,
 ) merge_model.Error![]const u8 {
+    const patches = try resolvedPatches(arena, plan, require_all);
+    return applyPatches(arena, plan.ours.bytes, patches);
+}
+
+pub fn validatedPartial(arena: std.mem.Allocator, plan: *const merge_model.MergePlan) merge_model.Error![]const u8 {
+    const patches = try resolvedPatches(arena, plan, false);
+    const output = try applyPatches(arena, plan.ours.bytes, patches);
+    const parsed = try parser.parseSpanned(arena, output);
+    try @import("merge_validate.zig").validateParsed(arena, parsed);
+    // Well-formed YAML alone cannot prove that an inserted key stayed on its owner.
+    for (patches) |patch| {
+        if (patch.insertion != .field) continue;
+        const field = patch.insertion.field;
+        const owner = findDocument(parsed, field.document) orelse return error.InvalidMerge;
+        const parent = try fieldParent(owner.body, field.path);
+        if (parent.get(fieldName(field.path)) == null) return error.InvalidMerge;
+    }
+    return output;
+}
+
+fn resolvedPatches(
+    arena: std.mem.Allocator,
+    plan: *const merge_model.MergePlan,
+    require_all: bool,
+) merge_model.Error![]const Patch {
     var patches: std.ArrayList(Patch) = .empty;
     var dependency_path: std.ArrayList(merge_model.AtomicId) = .empty;
     for (plan.atomic_operations) |atomic| {
@@ -113,11 +148,15 @@ pub fn applyResolved(
                 .replacement = replacement.bytes,
                 .atomic_id = 0,
                 .order = @import("merge_binding.zig").patchOrder(plan, collection),
+                .insertion = if (collection.original == null)
+                    .{ .field = .{ .document = collection.identity.document, .path = collection.identity.property_path } }
+                else
+                    .none,
                 .line_ending = if (collection.original == null) plan.ours.lineEndingAt(replacement.span.start) else null,
             });
         }
     }
-    return applyPatches(arena, plan.ours.bytes, patches.items);
+    return patches.items;
 }
 
 fn reviewCollectionPreview(
@@ -250,6 +289,7 @@ fn appendPatch(
         .replacement = inserted,
         .atomic_id = operation.atomic_id,
         .order = entry.whole.start,
+        .insertion = .{ .field = .{ .document = operation.identity.document, .path = operation.property_path } },
     });
 }
 
@@ -1313,6 +1353,7 @@ fn appendDocumentPatch(
             .line_ending = plan.ours.lineEndingAt(plan.ours.bytes.len),
             .replacement = value,
             .atomic_id = operation.atomic_id,
+            .insertion = .document,
             .order = documentInsertionOrder(plan, operation, insertion_side),
         });
     }
@@ -1336,6 +1377,7 @@ fn appendDocumentPatch(
         .line_ending = plan.ours.lineEndingAt(insert_at),
         .replacement = inserted.bytes,
         .atomic_id = operation.atomic_id,
+        .insertion = .document,
         .order = documentInsertionOrder(plan, operation, insertion_side),
     });
 }
@@ -1836,4 +1878,28 @@ test "merge validation rejects a second mapping separator in a plain scalar" {
     // Concatenated fields must not pass final validation as a single, different value.
     try testing.expectError(error.InvalidMerge, validate(memory.allocator(), prefix ++ "2000  m_EnableInstancingVariants: 1\n"));
     try validate(memory.allocator(), prefix ++ "\"label: value\"\n  url: https://example.com\n");
+}
+
+test "merge apply: field insertions stay in their document at a shared boundary" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const merge = @import("merge.zig");
+    const main = "--- !u!114 &1\nMonoBehaviour:\n  startLives: 3\n";
+    const legacy = "  legacyMode: 0\n";
+    const fields = "  initialScore: 100\n  levels: [1, 2]\n";
+    const sound = "--- !u!114 &2\nMonoBehaviour:\n  volume: 1\n";
+    // Dropping the last field puts both new entries and the next header at the same
+    // offset. The result is valid YAML even if those entries end up on SoundSettings.
+    inline for (.{ "", "--- !u!114 &3\nMonoBehaviour:\n  speed: 3\n" }) |tail| {
+        const base = main ++ legacy ++ tail;
+        const removed = main ++ tail;
+        const added = main ++ fields ++ legacy ++ sound ++ tail;
+        const expected = main ++ fields ++ sound ++ tail;
+        for ([_][2][]const u8{ .{ removed, added }, .{ added, removed } }) |sides| {
+            const built = try merge.build(arena, base, sides[0], sides[1]);
+            try testing.expectEqualStrings(expected, built.partial);
+            try testing.expectEqualStrings(expected, try merge.finish(arena, &built.plan));
+        }
+    }
 }

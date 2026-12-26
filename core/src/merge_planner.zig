@@ -131,6 +131,7 @@ fn buildSemanticWithOptions(
     for (base.documents) |base_document| {
         const ours_document = findDocument(ours.documents, base_document.class_id, base_document.file_id) orelse continue;
         const theirs_document = findDocument(theirs.documents, base_document.class_id, base_document.file_id) orelse continue;
+        if (!sameFieldSource(ours_document, theirs_document)) continue;
         try collectDocumentHeader(
             arena,
             &operations,
@@ -239,6 +240,18 @@ fn collectDocumentHeader(
     });
 }
 
+// A stable local file ID does not make script fields or prefab overrides
+// portable to a different source. Let the whole-document decision handle
+// both the one-sided replacement and any competing edits in that case.
+fn sameFieldSource(ours: model.Document, theirs: model.Document) bool {
+    const key: []const u8 = switch (ours.class_id) {
+        114 => "m_Script",
+        1001 => "m_SourcePrefab",
+        else => return true,
+    };
+    return equalOptional(ours.body.get(key), theirs.body.get(key));
+}
+
 fn collectRemainingDocuments(
     arena: std.mem.Allocator,
     operations: *std.ArrayList(merge_model.Operation),
@@ -257,8 +270,8 @@ fn collectRemainingDocuments(
         const base_document = findDocumentPointer(base.documents, document_id);
         const ours_document = findDocumentPointer(ours.documents, document_id);
         const theirs_document = findDocumentPointer(theirs.documents, document_id);
-        if ((base_document != null) == (ours_document != null) and
-            (base_document != null) == (theirs_document != null)) continue;
+        if (base_document != null and ours_document != null and theirs_document != null and
+            sameFieldSource(ours_document.?.*, theirs_document.?.*)) continue;
         if (hasWholeDocumentOperation(operations.items, document_id)) continue;
 
         const decision = decideDocument(base_document, ours_document, theirs_document);

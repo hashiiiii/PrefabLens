@@ -312,8 +312,7 @@ fn resolveContent(
     }
     if (state.outcome == .aborted) return .aborted;
     if (state.outcome != .ready) return .unresolved;
-    const bytes = core.merge.finish(git.arena, &built.plan) catch return .unresolved;
-    core.merge.validation.validate(git.arena, bytes) catch return .unresolved;
+    const bytes = core.merge.finishForPath(git.arena, &built.plan, path) catch return .unresolved;
     try file_conflict.finishContent(git, prepared, bytes);
     return .resolved;
 }

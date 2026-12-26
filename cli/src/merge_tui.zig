@@ -2993,7 +2993,7 @@ pub const View = struct {
                 return ctx.consumeAndRedraw();
             },
         };
-        if (try core.merge.validation.diagnose(self.state.allocator, bytes)) |diagnostic| {
+        if (try core.merge.validation.diagnose(self.state.allocator, bytes, self.path)) |diagnostic| {
             const message = try diagnostic.text(self.state.allocator);
             if (diagnostic.file_id) |id| for (self.state.conflict_indices, 0..) |operation_index, index| {
                 if (self.state.plan.operations[operation_index].identity.document.file_id == id) {

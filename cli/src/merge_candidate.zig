@@ -319,8 +319,8 @@ pub const Candidate = struct {
             var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer memory.deinit();
             var built = (try self.buildWithMode(index, try self.selected(), false, memory.allocator())) orelse continue;
-            const bytes = core.merge.finish(memory.allocator(), &built.plan) catch continue;
             const path = self.items.items[index].paths[0];
+            const bytes = core.merge.finishForPath(memory.allocator(), &built.plan, path) catch continue;
             const entry = (try files.treeEntry(self.git, self.result.tree, path)) orelse continue;
             try self.put(path, entry.mode, bytes);
             try self.retire(&.{path});

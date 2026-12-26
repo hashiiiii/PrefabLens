@@ -74,6 +74,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     try automatic(ctx);
+    try unityInvariants(ctx);
     try @import("git_nonunity_tests.zig").run(ctx.git, scratch, prefablens);
     try @import("git_replay_tests.zig").run(ctx.git, scratch, prefablens);
     try nonInteractive(ctx);
@@ -137,6 +138,36 @@ fn automatic(ctx: Context) !void {
         }
     }
 }
+fn unityInvariants(ctx: Context) !void {
+    const root = struct {
+        fn object(comptime go: []const u8, comptime transform: []const u8, comptime body: []const u8) []const u8 {
+            return "--- !u!1 &" ++ go ++ "\nGameObject:\n  m_Component:\n  - component: {fileID: " ++ transform ++ "}\n" ++
+                (if (body.len == 0) "" else "  - component: {fileID: " ++ body ++ "}\n") ++
+                "--- !u!4 &" ++ transform ++ "\nTransform:\n  m_GameObject: {fileID: " ++ go ++ "}\n  m_Children: []\n  m_Father: {fileID: 0}\n" ++
+                (if (body.len == 0) "" else "--- !u!54 &" ++ body ++ "\nRigidbody:\n  m_GameObject: {fileID: " ++ go ++ "}\n");
+        }
+    }.object;
+    const original = comptime root("1", "4", "");
+    const replaced: t.FileSides = .{ .path = "Assets/Root.prefab", .base = original, .ours = root("2", "5", ""), .theirs = root("3", "6", "") };
+    const files = [_]t.FileSides{
+        replaced,
+        .{ .path = "Assets/Body.prefab", .base = original, .ours = root("1", "4", "54"), .theirs = root("1", "4", "55") },
+        .{ .path = "Assets/Rotation.prefab", .base = original ++ "  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n", .ours = original ++ "  m_LocalRotation: {x: 1, y: 0, z: 0, w: 0}\n", .theirs = original ++ "  m_LocalRotation: {x: 0, y: 1, z: 0, w: 0}\n" },
+    };
+    // The strategy retries a conflicted driver with full project context. Neither
+    // entry point may clear the unmerged stages for a structurally invalid result.
+    for ([_][]const u8{ "ort", "prefablens" }) |strategy| {
+        const git = try ctx.repo(try std.fmt.allocPrint(ctx.git.arena, "unity-{s}", .{strategy}), &files);
+        try t.expectCode(try git.run(&.{ "merge", "-s", strategy, "--no-edit", "remote" }), 1, "Unity conflicts");
+        for (files) |file| {
+            try markers(git, file.path);
+            try t.require((try git.output(&.{ "ls-files", "-u", "--", file.path })).len != 0, file.path);
+        }
+        try git.ok(&.{ "merge", "--abort" });
+        for (files) |file| try expectFile(git, file.path, file.ours);
+    }
+}
+
 fn nonInteractive(ctx: Context) !void {
     const cases = [_]struct { name: []const u8, files: []const t.FileSides }{
         .{ .name = "unity", .files = &.{.{ .path = "Assets/A.prefab", .base = base, .ours = ours, .theirs = conflict_theirs }} },

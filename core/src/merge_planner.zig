@@ -161,6 +161,7 @@ fn buildSemanticWithOptions(
         );
     }
 
+    try groupRotations(arena, &operations, &atomic_operations);
     try collectGameObjectOperations(
         arena,
         &operations,
@@ -332,6 +333,51 @@ const PrefabAtomic = struct {
     atomic_id: merge_model.AtomicId,
 };
 
+// One rotation can span a quaternion, its inspector hint and several sparse
+// PrefabInstance overrides. No individual axis can decide the winning side.
+fn groupRotations(
+    arena: std.mem.Allocator,
+    operations: *std.ArrayList(merge_model.Operation),
+    atomics: *std.ArrayList(merge_model.AtomicOperation),
+) merge_model.Error!void {
+    var groups: std.StringArrayHashMapUnmanaged(merge_model.AtomicId) = .empty;
+    for (operations.items) |operation| {
+        if (!operation.isRotation()) continue;
+        const identity = operation.identity;
+        const key = if (identity.item_ref) |target|
+            try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ identity.document.file_id, target.file_id, target.guid orelse "" })
+        else
+            try std.fmt.allocPrint(arena, "{d}", .{identity.document.file_id});
+        const group = try groups.getOrPut(arena, key);
+        if (!group.found_existing) {
+            group.value_ptr.* = @intCast(atomics.items.len);
+            try atomics.append(arena, .{ .id = group.value_ptr.*, .kind = operation.kind, .operation_ids = &.{} });
+        }
+        const id = group.value_ptr.*;
+        if (operation.kind == .prefab_override and operation.item_path == null) {
+            // Membership changes already belong to the sequence; keep its order dependency.
+            try adoptOperation(arena, operations, atomics, operation.id, id);
+        } else {
+            operations.items[operation.id].atomic_id = id;
+        }
+        try appendAtomicOperationId(arena, &atomics.items[id], operation.id);
+    }
+    for (groups.values()) |id| {
+        const members = atomics.items[id].operation_ids;
+        var ours_changed = false;
+        var theirs_changed = false;
+        var differ = false;
+        for (members) |member| {
+            const values = operations.items[member].values;
+            ours_changed = ours_changed or !equalOptionalBytes(values.base, values.ours);
+            theirs_changed = theirs_changed or !equalOptionalBytes(values.base, values.theirs);
+            differ = differ or !equalOptionalBytes(values.ours, values.theirs);
+        }
+        if (!ours_changed or !theirs_changed or !differ) continue;
+        for (members) |member| operations.items[member].resolution = .unresolved;
+    }
+}
+
 fn attachPrefabOverrides(
     arena: std.mem.Allocator,
     operations: *std.ArrayList(merge_model.Operation),
@@ -341,7 +387,7 @@ fn attachPrefabOverrides(
     var property_atomics: std.ArrayList(PrefabAtomic) = .empty;
     for (operations.items, 0..) |operation, operation_index| {
         if (operation.kind != .prefab_override) continue;
-        if (operation.item_path != null) continue;
+        if (operation.item_path != null or operation.isRotation()) continue;
         const override_kind = operation.identity.override_kind orelse return error.InvalidMerge;
         const atomic_id = if (structuralOperationKind(override_kind)) |structural_kind| blk: {
             const object = overrideObject(operation, override_kind) orelse
@@ -1303,7 +1349,7 @@ fn collectField(
     }
     if (hasMap(nodes)) {
         if (hasNonMap(nodes)) return error.UnsupportedStructure;
-        if (nodes.base == null or nodes.ours == null or nodes.theirs == null) {
+        if (merge_model.isTransformRotation(document_id, property_path) or nodes.base == null or nodes.ours == null or nodes.theirs == null) {
             return collectValueField(
                 arena,
                 operations,
@@ -1416,6 +1462,8 @@ fn collectValueField(
         },
         .resolution = resolution,
     });
+    // groupRotations owns the atomic ID for all fields of one rotation.
+    if (operations.items[operation_id].isRotation()) return;
     const ids = try arena.alloc(merge_model.OperationId, 1);
     ids[0] = operation_id;
     try atomic_operations.append(arena, .{
@@ -1887,6 +1935,8 @@ fn collectPrefabItemField(
             .conflict => .unresolved,
         },
     });
+    // groupRotations owns the atomic ID for all fields of one rotation.
+    if (operations.items[operation_id].isRotation()) return;
     const ids = try arena.alloc(merge_model.OperationId, 1);
     ids[0] = operation_id;
     try atomic_operations.append(arena, .{

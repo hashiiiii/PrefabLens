@@ -53,7 +53,7 @@ pub fn runWithGit(
             if (valid.plan.unresolvedCount() == 0) {
                 // Automatic acceptance needs the same final validation as an
                 // interactive result, including its selected source context.
-                const output = core.merge.finish(arena, &valid.plan) catch |err| switch (err) {
+                const output = core.merge.finishForPath(arena, &valid.plan, args.path) catch |err| switch (err) {
                     error.OutOfMemory => return merge_io.reportFailure(stderr, args.path),
                     else => null,
                 };

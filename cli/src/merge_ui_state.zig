@@ -474,7 +474,7 @@ fn resolutionForSide(
         .ours => operation.values.ours,
         .theirs => operation.values.theirs,
     };
-    return if (value == null) .remove else .{ .take = side };
+    return if (value == null and !operation.isRotation()) .remove else .{ .take = side };
 }
 
 fn conflictPlan(arena: std.mem.Allocator, count: u8) !core.merge.BuildResult {

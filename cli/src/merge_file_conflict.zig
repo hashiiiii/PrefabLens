@@ -133,8 +133,7 @@ pub fn resolveWithContext(git: Git, result: strategy.Result, conflict: strategy.
                 try merge_tui.run(git.io, git.arena, env, &state, final_path, merge.partial, working_file, bindings);
             }
             if (state.outcome != .ready) return .aborted;
-            const resolved = core.merge.finish(git.arena, &merge.plan) catch return .unresolved;
-            core.merge.validation.validate(git.arena, resolved) catch return .unresolved;
+            const resolved = core.merge.finishForPath(git.arena, &merge.plan, final_path) catch return .unresolved;
             break :blk resolved;
         } else if (layout.ours != null) ours else theirs;
         try replacements.append(git.arena, .{ .path = final_path, .bytes = bytes, .mode = mergeMode(layout.base, layout.ours, layout.theirs) });

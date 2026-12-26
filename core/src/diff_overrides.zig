@@ -199,7 +199,7 @@ fn findMod(mods: []Mod, path: []const u8) ?Mod {
 // Full override enumeration for an instance present on only one side (added/removed).
 // Values go on after if added, on before if removed.
 pub fn soleInstanceOverrides(arena: std.mem.Allocator, doc: *const model.Document, status: Status) ![]model.OverrideDiff {
-    return soleOverridesFromMods(arena, doc, try dedupModsLastWins(arena, try collectMods(arena, doc)), status);
+    return soleOverridesFromMods(arena, doc, try dedupModsLastWins(arena, try collectMods(arena, doc)), status, null);
 }
 
 // Collapse duplicate (target, propertyPath) to one, last-wins (display position is the first occurrence). Real files
@@ -215,17 +215,17 @@ fn dedupModsLastWins(arena: std.mem.Allocator, mods: []Mod) ![]Mod {
 
 // Leftover rows of an expanded instance (for instantiate): drop mods applied to the
 // synthesis, keep only the unapplied ones in the usual degraded view (don't drop silently).
-pub fn soleInstanceOverridesSkipping(arena: std.mem.Allocator, doc: *const model.Document, status: Status, applied: *const std.StringHashMapUnmanaged(void)) ![]model.OverrideDiff {
+pub fn leftoverOverrides(arena: std.mem.Allocator, doc: *const model.Document, status: Status, previous: ?*const model.Document, applied: *const std.StringHashMapUnmanaged(void)) ![]model.OverrideDiff {
     const all = try dedupModsLastWins(arena, try collectMods(arena, doc));
     var kept: std.ArrayList(Mod) = .empty;
     for (all) |m| {
         if (applied.contains(try m.key(arena))) continue;
         try kept.append(arena, m);
     }
-    return soleOverridesFromMods(arena, doc, kept.items, status);
+    return soleOverridesFromMods(arena, doc, kept.items, status, previous);
 }
 
-fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, mods: []Mod, status: Status) ![]model.OverrideDiff {
+fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, mods: []Mod, status: Status, previous: ?*const model.Document) ![]model.OverrideDiff {
     var out: std.ArrayList(model.OverrideDiff) = .empty;
 
     // Placement summary: a single synthesized row if all components are present.
@@ -282,7 +282,7 @@ fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, m
         ));
     }
     if (status == .added) {
-        try appendStructuralSummaries(arena, &out, null, doc);
+        try appendStructuralSummaries(arena, &out, previous, doc);
     } else {
         try appendStructuralSummaries(arena, &out, doc, null);
     }
@@ -290,17 +290,24 @@ fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, m
     return out.toOwnedSlice(arena);
 }
 
-fn modificationSeqLen(doc: *const model.Document, key: []const u8) usize {
-    const m = doc.body.get("m_Modification") orelse return 0;
-    if (m.* != .map) return 0;
-    const v = m.get(key) orelse return 0;
-    return switch (v.*) {
-        .seq => |s| s.len,
-        else => 0,
-    };
+fn modificationSeq(doc: ?*const model.Document, key: []const u8) []*Node {
+    const owner = doc orelse return &.{};
+    const list = Node.get(owner.body.get("m_Modification"), key) orelse return &.{};
+    return if (list.* == .seq) list.seq else &.{};
 }
 
-// Full expansion of m_Added*/m_Removed* is out of scope. A single count-summary row prevents information from silently vanishing.
+fn structuralLabel(arena: std.mem.Allocator, field: model.FieldDiff) ![]const u8 {
+    const path = try inspector.displayPath(arena, field.path);
+    const before = Node.asRef(field.before) orelse return path;
+    const after = Node.asRef(field.after) orelse return path;
+    // The human-readable renderers normally show only the asset path for an
+    // external reference. Two subobjects of that asset would look identical.
+    if (before.file_id != after.file_id and before.guid != null and after.guid != null and
+        std.mem.eql(u8, before.guid.?, after.guid.?))
+        return std.fmt.allocPrint(arena, "{s} (#{d} → #{d})", .{ path, before.file_id, after.file_id });
+    return path;
+}
+
 fn appendStructuralSummaries(arena: std.mem.Allocator, out: *std.ArrayList(model.OverrideDiff), before_doc: ?*const model.Document, after_doc: ?*const model.Document) !void {
     const keys = [_]struct { key: []const u8, label: []const u8 }{
         .{ .key = "m_AddedGameObjects", .label = "Added GameObjects" },
@@ -309,15 +316,28 @@ fn appendStructuralSummaries(arena: std.mem.Allocator, out: *std.ArrayList(model
         .{ .key = "m_RemovedGameObjects", .label = "Removed GameObjects" },
     };
     for (keys) |e| {
-        const alen = if (after_doc) |ad| modificationSeqLen(ad, e.key) else 0;
-        const blen = if (before_doc) |bd| modificationSeqLen(bd, e.key) else 0;
-        if (alen == blen) continue;
+        const before = modificationSeq(before_doc, e.key);
+        const after = modificationSeq(after_doc, e.key);
+        if (before.len == after.len) {
+            // Counts cannot distinguish a replaced reference, a new owner or
+            // an insertion-index change. Preserve the actual leaf values.
+            var fields: std.ArrayList(model.FieldDiff) = .empty;
+            try @import("diff.zig").diffSeq(arena, &fields, e.label, before, after);
+            for (fields.items) |field| try out.append(arena, .{
+                .group = "Overrides",
+                .label = try structuralLabel(arena, field),
+                .status = field.status,
+                .before = field.before,
+                .after = field.after,
+            });
+            continue;
+        }
         // Count from the surviving side: if the whole instance is removed, emit the before count.
-        const count = if (after_doc != null) alen else blen;
+        const count = if (after_doc != null) after.len else before.len;
         try out.append(arena, .{
             .group = "Overrides",
             .label = try std.fmt.allocPrint(arena, "{s} ({d})", .{ e.label, count }),
-            .status = if (alen > blen) .added else .removed,
+            .status = if (after.len > before.len) .added else .removed,
             .before = null,
             .after = null,
         });

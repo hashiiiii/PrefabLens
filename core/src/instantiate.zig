@@ -110,7 +110,7 @@ fn expandNode(ctx: *Ctx, node: *model.ObjectDiff, docs: *std.AutoHashMap(i64, *m
         node.children = try concatObjects(ctx.arena, node.children, sub.roots);
     }
     // Keep unapplied mods as rows (don't drop them silently).
-    const leftover = try diff_overrides.soleInstanceOverridesSkipping(ctx.arena, inst_doc, node.status, &applied);
+    const leftover = try diff_overrides.leftoverOverrides(ctx.arena, inst_doc, node.status, null, &applied);
     node.overrides = try concatOverrides(ctx.arena, leftover, inner_overrides);
 }
 
@@ -144,7 +144,7 @@ fn expandModified(ctx: *Ctx, node: *model.ObjectDiff, depth: usize) !void {
     const sub_fd = try diffmod.computeParsed(ctx.arena, src_before, src_after);
     for (sub_fd.unresolved_guids) |g| try ctx.guids.put(ctx.arena, g, {});
     node.overrides = try concatOverrides(ctx.arena, placement, try overridesFromResolved(ctx.arena, sub_fd));
-    const leftover = try diff_overrides.soleInstanceOverridesSkipping(ctx.arena, after_inst, .added, &applied);
+    const leftover = try diff_overrides.leftoverOverrides(ctx.arena, after_inst, .added, before_inst, &applied);
     node.overrides = try concatOverrides(ctx.arena, node.overrides, leftover);
 }
 
@@ -734,4 +734,39 @@ test "instantiate: modified variant collection overrides show resolved item path
         try testing.expectEqualStrings("9", row.after.?.scalar);
     }
     try testing.expect(saw);
+}
+
+test "instantiate: structural override replacements survive expansion without extra count summaries" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications: []\n    ";
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: srcguid, type: 3}\n";
+    var assets: Assets = .empty;
+    try assets.put(arena, "srcguid", @embedFile("testdata/cylinder_before.prefab"));
+    // Count-only summaries used to hide changes to both references and the
+    // insertion metadata of an added component or GameObject.
+    inline for (.{ "m_RemovedComponents", "m_RemovedGameObjects", "m_AddedComponents", "m_AddedGameObjects" }) |key| {
+        const removed = comptime std.mem.startsWith(u8, key, "m_Removed");
+        const item = prefix ++ key ++ ":\n    - " ++ if (removed) "" else "targetCorrespondingSourceObject: {fileID: 123, guid: srcguid, type: 3}\n      addedObject: {fileID: 40}\n      insertIndex: ";
+        const before = item ++ (if (removed) "{fileID: 10, guid: srcguid, type: 3}" else "0") ++ suffix;
+        const after = item ++ (if (removed) "{fileID: 20, guid: srcguid, type: 3}" else "1") ++ suffix;
+        const same = try root.diffBytesWithAssets(arena, before, before, &assets);
+        try testing.expectEqual(@as(usize, 0), same.roots.len);
+        for ([_]Assets{ .empty, assets }) |sources| {
+            const result = try root.diffBytesWithAssets(arena, before, after, &sources);
+            try testing.expectEqual(@as(usize, 1), result.roots.len);
+            const rows = result.roots[0].overrides;
+            try testing.expectEqual(@as(usize, 1), rows.len);
+            try testing.expectEqual(model.Status.modified, rows[0].status);
+            if (removed) {
+                try testing.expect(std.mem.indexOf(u8, rows[0].label, "#10 → #20") != null);
+                try testing.expectEqual(@as(i64, 10), rows[0].before.?.ref.file_id);
+                try testing.expectEqual(@as(i64, 20), rows[0].after.?.ref.file_id);
+            } else {
+                try testing.expectEqualStrings("0", rows[0].before.?.scalar);
+                try testing.expectEqualStrings("1", rows[0].after.?.scalar);
+            }
+        }
+    }
 }

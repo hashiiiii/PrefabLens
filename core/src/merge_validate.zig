@@ -24,6 +24,41 @@ pub const Diagnostic = struct {
     }
 };
 
+// Unity checks the physics family per GameObject, not per scene or fileID.
+// Compound colliders are legal; even two different body classes are not.
+const Physics = struct {
+    const Dimension = enum { d2, d3 };
+    dimension: ?Dimension = null,
+    body: bool = false,
+    controller: bool = false,
+
+    fn add(self: *Physics, class_id: u32) ?[]const u8 {
+        const dimension: Dimension = switch (class_id) {
+            50 => .d2, // Rigidbody2D
+            54, 171741748 => .d3, // Rigidbody, ArticulationBody
+            // Collider2D and Collider subclasses from Unity's ClassID Reference.
+            53, 58, 60, 61, 66, 68, 70, 19719996, 893571522 => .d2,
+            56, 64, 65, 135, 136, 143, 146, 154 => .d3,
+            else => return null,
+        };
+        if (self.dimension != null and self.dimension != dimension)
+            return "Cannot mix 2D and 3D physics bodies or colliders on one GameObject.";
+        self.dimension = dimension;
+        switch (class_id) {
+            50, 54, 171741748 => {
+                if (self.body) return "Multiple physics bodies on one GameObject.";
+                self.body = true;
+            },
+            143 => {
+                if (self.controller) return "Multiple CharacterControllers on one GameObject.";
+                self.controller = true;
+            },
+            else => {},
+        }
+        return null;
+    }
+};
+
 const Index = struct {
     arena: std.mem.Allocator,
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
@@ -112,6 +147,7 @@ const Index = struct {
             };
             if (components.* != .seq) return self.invalid("Component membership and owner reference disagree.");
             var transform_count: usize = 0;
+            var physics: Physics = .{};
             for (components.seq) |item| {
                 if (item.* != .map) return self.invalid("Component membership and owner reference disagree.");
                 const component_node = item.get("component") orelse
@@ -121,6 +157,11 @@ const Index = struct {
                 const component = self.documents.get(component_node.ref.file_id) orelse
                     return self.invalid("Component membership and owner reference disagree.");
                 if (component.class_id == 4 or component.class_id == 224) transform_count += 1;
+                if (physics.add(component.class_id)) |message| {
+                    self.subject(document.file_id, "m_Component");
+                    if (self.diagnostic) |diagnostic| diagnostic.related_id = component.file_id;
+                    return self.invalid(message);
+                }
                 const owner = try owners.getOrPut(self.arena, component.file_id);
                 if (owner.found_existing) return self.invalid("Component membership and owner reference disagree.");
                 owner.value_ptr.* = document.file_id;
@@ -185,6 +226,30 @@ const Index = struct {
         }
     }
 
+    fn requireSinglePrefabRoot(self: *const Index) merge_model.Error!void {
+        var root: ?i64 = null;
+        for (self.all_documents) |document| {
+            // A variant inherits its root through the instance. Its stripped
+            // Transform records are references, not additional local roots.
+            if (document.stripped) continue;
+            const transform = document.class_id == 4 or document.class_id == 224;
+            const parent = if (transform)
+                document.body.get("m_Father")
+            else if (document.class_id == 1001)
+                (document.body.get("m_Modification") orelse continue).get("m_TransformParent")
+            else
+                continue;
+            const reference = model.Node.asRef(parent) orelse continue;
+            if (reference.file_id != 0 or reference.guid != null) continue;
+            if (root) |previous| {
+                self.subject(document.file_id, if (transform) "m_Father" else "m_Modification.m_TransformParent");
+                if (self.diagnostic) |diagnostic| diagnostic.related_id = previous;
+                return self.invalid("Multiple roots in a prefab.");
+            }
+            root = document.file_id;
+        }
+    }
+
     fn hierarchyParent(self: *const Index, transform: model.Document) merge_model.Error!*const model.Node {
         self.subject(transform.file_id, "m_Father");
         if (transform.body.get("m_Father")) |father| return father;
@@ -221,34 +286,39 @@ const Index = struct {
 };
 
 pub fn validate(arena: std.mem.Allocator, bytes: []const u8) merge_model.Error!void {
-    try check(arena, bytes, null);
+    try validateForPath(arena, bytes, "");
+}
+
+pub fn validateForPath(arena: std.mem.Allocator, bytes: []const u8, path: []const u8) merge_model.Error!void {
+    try check(arena, bytes, path, null);
 }
 
 pub fn validateParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile) merge_model.Error!void {
-    try checkParsed(arena, parsed, null);
+    try checkParsed(arena, parsed, "", null);
 }
 
-pub fn diagnose(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!?Diagnostic {
+pub fn diagnose(arena: std.mem.Allocator, bytes: []const u8, path: []const u8) std.mem.Allocator.Error!?Diagnostic {
     var diagnostic: Diagnostic = .{};
-    check(arena, bytes, &diagnostic) catch |err| switch (err) {
+    check(arena, bytes, path, &diagnostic) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return diagnostic,
     };
     return null;
 }
 
-fn check(arena: std.mem.Allocator, bytes: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
+fn check(arena: std.mem.Allocator, bytes: []const u8, path: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
     const parsed = try parser.parseSpanned(arena, bytes);
-    try checkParsed(arena, parsed, diagnostic);
+    try checkParsed(arena, parsed, path, diagnostic);
 }
 
-fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, diagnostic: ?*Diagnostic) merge_model.Error!void {
+fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
     if (parsed.diagnostics.len != 0) return error.InvalidMerge;
     var index = try Index.init(arena, parsed.documents);
     index.diagnostic = diagnostic;
     try index.requireUniqueFileIds();
     try index.requireComponentOwnership();
     try index.requireBidirectionalHierarchy();
+    if (std.ascii.endsWithIgnoreCase(path, ".prefab")) try index.requireSinglePrefabRoot();
     try index.requireAcyclicHierarchy();
     try index.requireInternalReferences();
 }
@@ -258,11 +328,11 @@ test "merge validation: a missing reference identifies its editable property" {
     defer memory.deinit();
     const arena = memory.allocator();
     // The TUI must point to the value that needs repair instead of closing on a generic failure.
-    const diagnostic = (try diagnose(arena, "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 99}\n")).?;
+    const diagnostic = (try diagnose(arena, "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 99}\n", "")).?;
     try testing.expectEqual(@as(?i64, 1), diagnostic.file_id);
     try testing.expectEqual(@as(?i64, 99), diagnostic.related_id);
     try testing.expectEqualStrings("target", diagnostic.property_path);
-    try testing.expect(try diagnose(arena, "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 0}\n") == null);
+    try testing.expect(try diagnose(arena, "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 0}\n", "") == null);
 }
 
 test "merge planner: groups both parent lists with the child father" {
@@ -551,7 +621,44 @@ test "merge validation: stripped transforms cannot parent their own prefab insta
     try validate(arena, ours);
     try validate(arena, theirs);
     try testing.expectError(error.InvalidMerge, merge.build(arena, base, ours, theirs));
-    const diagnostic = (try diagnose(arena, a ++ under_b ++ b ++ under_a ++ transforms)).?;
+    const diagnostic = (try diagnose(arena, a ++ under_b ++ b ++ under_a ++ transforms, "")).?;
     try testing.expectEqualStrings("Parent hierarchy contains a cycle.", diagnostic.message);
     try testing.expectEqualStrings("m_Modification.m_TransformParent", diagnostic.property_path);
+}
+
+test "prefab roots include variants but not stripped proxies or nested instances" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = @embedFile("testdata/merge/component-add/base.prefab");
+    const instance = "--- !u!1001 &8\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: ";
+    const variant = instance ++ "{fileID: 0}\n";
+    // A scene may contain the exact same two roots that invalidate a prefab.
+    try validateForPath(arena, root ++ variant, "Multi.unity");
+    try testing.expectError(error.InvalidMerge, validateForPath(arena, root ++ variant, "Multi.PREFAB"));
+    try validateForPath(arena, root ++ instance ++ "{fileID: 4}\n", "Nested.prefab");
+    try validateForPath(arena, variant ++ "--- !u!4 &20 stripped\nTransform:\n  m_CorrespondingSourceObject: {fileID: 4100, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  m_PrefabInstance: {fileID: 8}\n", "Variant.prefab");
+}
+
+test "one GameObject can combine colliders but cannot mix physics families or bodies" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const owner = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  - component: {fileID: 5}\n  - component: {fileID: 6}\n--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
+    const body = "--- !u!54 &5\nRigidbody:\n  m_GameObject: {fileID: 1}\n";
+    const body2d = "--- !u!50 &6\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n";
+    const box = "--- !u!65 &5\nBoxCollider:\n  m_GameObject: {fileID: 1}\n";
+    const other_box = "--- !u!65 &6\nBoxCollider:\n  m_GameObject: {fileID: 1}\n";
+    const box2d = "--- !u!61 &5\nBoxCollider2D:\n  m_GameObject: {fileID: 1}\n";
+    // These combinations match Unity's AddComponent rules even when the two
+    // branches allocated independent IDs and each branch is valid alone.
+    try validate(arena, owner ++ box ++ other_box);
+    try validate(arena, owner ++ body ++ other_box);
+    try validate(arena, owner ++ box2d ++ body2d);
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!50 &5\nRigidbody2D:\n  m_GameObject: {fileID: 1}\n" ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ body ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ body ++ "--- !u!171741748 &6\nArticulationBody:\n  m_GameObject: {fileID: 1}\n"));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box ++ body2d));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box2d ++ other_box));
+    try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!143 &5\nCharacterController:\n  m_GameObject: {fileID: 1}\n--- !u!143 &6\nCharacterController:\n  m_GameObject: {fileID: 1}\n"));
 }

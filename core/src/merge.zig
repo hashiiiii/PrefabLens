@@ -169,9 +169,10 @@ pub fn resolve(
     var document_custom: ?OperationId = null;
     switch (resolution) {
         .unresolved => return error.InvalidResolution,
-        .take => |side| if (side == .base or operation.values.get(side) == null)
+        .take => |side| if (side == .base or (operation.values.get(side) == null and !operation.isRotation()))
             return error.InvalidResolution,
         .custom => |value| {
+            if (operation.isRotation()) return error.InvalidResolution;
             if (atomic.kind == .component and
                 (operation.kind == .sequence_membership or operation.kind == .component))
             {
@@ -196,7 +197,11 @@ pub fn resolve(
     for (atomic.operation_ids, previous) |id, *old_resolution| {
         const member = merge_model.operationById(plan, id).?;
         old_resolution.* = member.resolution;
-        if (component_custom) |custom| {
+        // An axis can exist only on the opposite side. Selecting a sparse
+        // rotation removes just those missing overrides, not the whole group.
+        if (stored_resolution == .take and member.isRotation() and member.values.get(stored_resolution.take) == null) {
+            member.resolution = .remove;
+        } else if (component_custom) |custom| {
             if (member.id == custom.membership_id) {
                 member.resolution = .{ .take = custom.membership_side };
             } else if (member.id == custom.document_id) {
@@ -357,6 +362,7 @@ pub fn combinedCollectionValue(arena: std.mem.Allocator, plan: *const MergePlan,
 }
 pub fn supportsCustomResolution(plan: *const MergePlan, operation_id: OperationId) bool {
     const operation = merge_model.operationByIdConst(plan, operation_id) orelse return false;
+    if (operation.isRotation()) return false;
     if (operation.collection != null) return true;
     const atomic = for (plan.atomic_operations) |*candidate| {
         if (candidate.id == operation.atomic_id) break candidate;
@@ -390,6 +396,14 @@ fn equalOptionalValues(a: ?SideValue, b: ?SideValue) bool {
     const a_node = a.?.node orelse return false;
     const b_node = b.?.node orelse return false;
     return model.Node.eql(a_node, b_node);
+}
+
+// The destination, not a temporary Git input name, determines whether a
+// multi-root hierarchy is a valid scene or an invalid prefab.
+pub fn finishForPath(arena: std.mem.Allocator, plan: *const MergePlan, path: []const u8) Error![]const u8 {
+    const result = try finish(arena, plan);
+    try validation.validateForPath(arena, result, path);
+    return result;
 }
 
 pub fn finish(arena: std.mem.Allocator, plan: *const MergePlan) Error![]const u8 {
@@ -821,9 +835,30 @@ test "source replacement cannot inherit edits to the previous script or prefab" 
     }
 }
 
+test "component additions keep their source position before another owner or SceneRoots" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const first = @embedFile("testdata/merge/component-add/base.prefab");
+    const first_added = @embedFile("testdata/merge/component-add/theirs.prefab");
+    const second = "--- !u!1 &2\nGameObject:\n  m_Component:\n  - component: {fileID: 5}\n";
+    const transform = "--- !u!4 &5\nTransform:\n  m_GameObject: {fileID: 2}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
+    const second_added = second ++ "  - component: {fileID: 50}\n" ++ transform ++ "--- !u!50 &50\nRigidbody2D:\n  m_GameObject: {fileID: 2}\n";
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n  - {fileID: 4}\n  - {fileID: 5}\n";
+    const base = first ++ second ++ transform ++ roots;
+    const a = first_added ++ second ++ transform ++ roots;
+    const b = first ++ second_added ++ roots;
+    // Unity serializes components next to their owner. Appending them at EOF
+    // breaks byte-for-byte replay even when no two edits share an owner.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        const built = try build(arena, base, ours, theirs);
+        try testing.expectEqualStrings(first_added ++ second_added ++ roots, try finishForPath(arena, &built.plan, "Owners.unity"));
+    }
+}
+
 test "component document custom resolution keeps its owner membership" {
     const support = @import("merge_test_support.zig");
-    const fixture = support.load("component-delete-edit", true);
+    const fixture = comptime support.load("component-delete-edit", true);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -845,6 +880,14 @@ test "component document custom resolution keeps its owner membership" {
     try testing.expect(supportsCustomResolution(&built.plan, component.id));
     try resolve(arena, &built.plan, component.id, .{ .custom = corrected });
     try testing.expectEqualStrings(expected, try finish(arena, &built.plan));
+
+    // The last line has no newline, but the insertion is *before* SceneRoots.
+    // Inferring the prefix from EOF would introduce a stray blank line here.
+    const roots = "--- !u!1660057539 &9223372036854775807\nSceneRoots:\n  m_Roots:\n  - {fileID: 4}";
+    var scene = try build(arena, fixture.base ++ roots, fixture.ours ++ roots, fixture.theirs ++ roots);
+    const body = support.findOperationByKind(&scene.plan, .component).?;
+    try resolve(arena, &scene.plan, body.id, .{ .custom = corrected });
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, roots }), try finishForPath(arena, &scene.plan, "Owner.unity"));
 }
 
 test "component document custom resolution can be edited again and reversed" {
@@ -1237,4 +1280,44 @@ test "the last field in a nested mapping may be removed by a collection binding"
     // Collection removals are materialized after ordinary fields, including in review mode.
     const built = try buildForReview(arena, parent ++ "\n" ++ a ++ b, parent ++ "\n" ++ a, parent ++ "\n" ++ b, .{});
     try testing.expectEqualStrings(parent ++ " {}\n", try finish(arena, &built.plan));
+}
+
+test "transform rotation and inspector hint resolve together without combining axes" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = @embedFile("testdata/merge/component-add/base.prefab");
+    const base = prefix ++ "  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}\n";
+    const ours = prefix ++ "  m_LocalRotation: {x: 0.7071068, y: 0, z: 0, w: 0.7071068}\n  m_LocalEulerAnglesHint: {x: 90, y: 0, z: 0}\n";
+    const theirs = prefix ++ "  m_LocalRotation: {x: 0, y: 0.7071068, z: 0, w: 0.7071068}\n  m_LocalEulerAnglesHint: {x: 0, y: 90, z: 0}\n";
+    // The two rotations share w. Independent axis decisions would produce a non-unit quaternion.
+    var built = try build(arena, base, ours, theirs);
+    try testing.expectError(error.InvalidResolution, finish(arena, &built.plan));
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finishForPath(arena, &built.plan, "Object.prefab"));
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .ours });
+    try testing.expectEqualStrings(ours, try finish(arena, &built.plan));
+    var one_side = try build(arena, base, base, theirs);
+    try testing.expectEqualStrings(theirs, try finish(arena, &one_side.plan));
+}
+
+test "sparse rotation overrides keep the chosen axes and changes to other targets" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const x = "    - target: {fileID: 4, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: m_LocalRotation.x\n      value: 1\n      objectReference: {fileID: 0}\n";
+    const y = "    - target: {fileID: 4, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: m_LocalRotation.y\n      value: 1\n      objectReference: {fileID: 0}\n";
+    const other = "    - target: {fileID: 8, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: m_LocalRotation.x\n      value: 1\n      objectReference: {fileID: 0}\n";
+    const suffix = "  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    // Unity may omit zero axes entirely. Choosing a side must remove only the opposing axis.
+    var built = try buildForReview(arena, prefix ++ " []\n" ++ suffix, prefix ++ "\n" ++ x ++ other ++ suffix, prefix ++ "\n" ++ y ++ suffix, .{});
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    const result = try finish(arena, &built.plan);
+    try testing.expect(std.mem.indexOf(u8, result, x) == null);
+    try testing.expect(std.mem.indexOf(u8, result, y) != null);
+    try testing.expect(std.mem.indexOf(u8, result, other) != null);
 }

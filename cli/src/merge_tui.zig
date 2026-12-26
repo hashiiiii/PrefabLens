@@ -2107,8 +2107,13 @@ pub const View = struct {
     ) !void {
         self.invalidateResultPreview();
         var input = initial;
+        const selected = self.selectedOperation() orelse return;
+        if (selected.isRotation()) {
+            self.state.status = "Choose Ours or Theirs for the entire rotation.";
+            return ctx.consumeAndRedraw();
+        }
         if (self.usesProperties()) {
-            if (!core.merge.supportsCustomResolution(self.state.plan, self.selectedOperation().?.id)) {
+            if (!core.merge.supportsCustomResolution(self.state.plan, selected.id)) {
                 self.state.status = "This component supports side selection only.";
                 return ctx.consumeAndRedraw();
             }
@@ -2123,7 +2128,7 @@ pub const View = struct {
                 return ctx.consumeAndRedraw();
             }
             const root = model.roots[3] orelse model.roots[1] orelse model.roots[2] orelse model.roots[0];
-            if (self.selectedOperation().?.kind == .field and root != null) {
+            if (selected.kind == .field and root != null) {
                 self.editor_review_root = root;
                 self.editor_review_path = model.rows[self.property_row].path;
                 const node = review.at(model.roots[3], self.editor_review_path.?);
@@ -2671,6 +2676,24 @@ pub const View = struct {
 
     fn columnText(self: *const View, arena: std.mem.Allocator, operation: *const core.merge.Operation, column: ValueColumn) std.mem.Allocator.Error![]const u8 {
         const pending = self.state.pending orelse operation.resolution;
+        if (operation.isRotation()) {
+            var text: std.ArrayList(u8) = .empty;
+            for (self.state.plan.operations) |*member| {
+                if (member.atomic_id != operation.atomic_id) continue;
+                const choice = if (pending == .remove) member.resolution else pending;
+                const side: core.merge.Side = switch (column) {
+                    .base => .base,
+                    .ours => .ours,
+                    .theirs => .theirs,
+                    .result => if (choice == .take) choice.take else continue,
+                };
+                const value = member.values.get(side) orelse continue;
+                if (text.items.len != 0) try text.append(arena, '\n');
+                if (member.kind == .field) try text.print(arena, "{s}: ", .{member.identity.property_path});
+                try text.appendSlice(arena, displaySide(self.state.plan, member, side, value));
+            }
+            return text.items;
+        }
         if (self.combinedChoices() and (column == .ours or column == .theirs)) {
             return core.merge.combinedCollectionValue(arena, self.state.plan, operation.id, if (column == .ours) .ours_first else .theirs_first) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2993,7 +3016,7 @@ pub const View = struct {
                 return ctx.consumeAndRedraw();
             },
         };
-        if (try core.merge.validation.diagnose(self.state.allocator, bytes)) |diagnostic| {
+        if (try core.merge.validation.diagnose(self.state.allocator, bytes, self.path)) |diagnostic| {
             const message = try diagnostic.text(self.state.allocator);
             if (diagnostic.file_id) |id| for (self.state.conflict_indices, 0..) |operation_index, index| {
                 if (self.state.plan.operations[operation_index].identity.document.file_id == id) {

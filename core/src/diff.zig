@@ -604,7 +604,7 @@ fn diffMap(
     }
 }
 
-fn diffSeq(
+pub fn diffSeq(
     arena: std.mem.Allocator,
     out: *std.ArrayList(FieldDiff),
     prefix: []const u8,

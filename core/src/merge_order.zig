@@ -28,6 +28,11 @@ pub fn merge(
     theirs_ids: []const []const u8,
 ) std.mem.Allocator.Error!OrderResult {
     const base = try rankMap(arena, base_ids);
+    // Value-only edits preserve every identity and pair constraint. Avoid
+    // allocating a complete graph just to recover the original list.
+    if (base.count() == base_ids.len and sameOrder(base_ids, ours_ids) and sameOrder(base_ids, theirs_ids)) {
+        return .{ .items = base_ids, .conflicts = &.{} };
+    }
     const ours = try rankMap(arena, ours_ids);
     const theirs = try rankMap(arena, theirs_ids);
     const context = OrderContext{ .base = base, .ours = ours, .theirs = theirs };
@@ -80,6 +85,12 @@ pub fn merge(
     return .{ .items = items, .conflicts = &.{} };
 }
 
+fn sameOrder(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| if (!std.mem.eql(u8, left, right)) return false;
+    return true;
+}
+
 pub fn stableTopologicalSort(
     arena: std.mem.Allocator,
     items: []const []const u8,
@@ -100,30 +111,35 @@ fn stableTopologicalSortWithContext(
     edges: []const Edge,
     context: OrderContext,
 ) (std.mem.Allocator.Error || error{OrderCycle})![]const []const u8 {
-    var selected: std.StringHashMapUnmanaged(void) = .empty;
-    var result: std.ArrayList([]const u8) = .empty;
-    while (result.items.len < items.len) {
-        var ready: ?[]const u8 = null;
-        for (items) |candidate| {
-            if (selected.contains(candidate) or hasUnselectedPredecessor(candidate, edges, selected)) continue;
-            if (ready == null or stableLessThan(context, candidate, ready.?)) ready = candidate;
-        }
-        const next = ready orelse return error.OrderCycle;
-        try selected.put(arena, next, {});
-        try result.append(arena, next);
-    }
-    return result.toOwnedSlice(arena);
-}
-
-fn hasUnselectedPredecessor(
-    candidate: []const u8,
-    edges: []const Edge,
-    selected: std.StringHashMapUnmanaged(void),
-) bool {
+    // The graph is dense. Scanning candidates in stable order costs at most
+    // O(n²), while updating only successors visits each constraint once.
+    const ordered = try stableItems(arena, items, context);
+    const indices = try rankMap(arena, ordered);
+    if (indices.count() != items.len) return error.OrderCycle;
+    const Vertex = struct {
+        incoming: usize = 0,
+        outgoing: std.ArrayList(usize) = .empty,
+        emitted: bool = false,
+    };
+    const graph = try arena.alloc(Vertex, items.len);
+    @memset(graph, .{});
     for (edges) |edge| {
-        if (std.mem.eql(u8, edge.after, candidate) and !selected.contains(edge.before)) return true;
+        const after = indices.get(edge.after) orelse continue;
+        const before = indices.get(edge.before) orelse return error.OrderCycle;
+        graph[after].incoming += 1;
+        try graph[before].outgoing.append(arena, after);
     }
-    return false;
+    const result = try arena.alloc([]const u8, items.len);
+    for (result) |*slot| {
+        for (graph, ordered) |*vertex, id| {
+            if (vertex.emitted or vertex.incoming != 0) continue;
+            vertex.emitted = true;
+            slot.* = id;
+            for (vertex.outgoing.items) |after| graph[after].incoming -= 1;
+            break;
+        } else return error.OrderCycle;
+    }
+    return result;
 }
 
 fn uniqueItems(
@@ -243,4 +259,12 @@ test "merge order: reports a constraint cycle" {
             .{ .before = "c", .after = "a" },
         },
     ));
+}
+
+test "merge order: newly unblocked candidates retain their original priority" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    // A plain FIFO would emit c before a because c was eligible from the start.
+    const result = try stableTopologicalSort(memory.allocator(), &.{ "a", "b", "c" }, &.{.{ .before = "b", .after = "a" }});
+    try testing.expectEqualSlices([]const u8, &.{ "b", "a", "c" }, result);
 }

@@ -172,7 +172,13 @@ const Builder = struct {
                     };
                     try entry.value_ptr.append(self.arena, .{
                         .ordinal = ordinal,
-                        .label = try core.displayPropertyPath(self.arena, labeled_path),
+                        .label = if (operation.isRotation())
+                            if (operation.identity.item_ref) |target|
+                                try std.fmt.allocPrint(self.arena, "Rotation (all axes) #{d}", .{target.file_id})
+                            else
+                                "Rotation (all axes)"
+                        else
+                            try core.displayPropertyPath(self.arena, labeled_path),
                     });
                 },
             }

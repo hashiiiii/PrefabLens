@@ -107,9 +107,8 @@ pub fn finish(
     const source_lock = lockSources(io, arena, prepared) catch
         return merge_io.reportFailure(stderr, prepared.args.merged);
     defer if (source_lock) |lock| lock.deinit(io);
-    const result = core.merge.finish(arena, &prepared.built.plan) catch
+    const result = core.merge.finishForPath(arena, &prepared.built.plan, prepared.args.merged) catch
         return merge_io.reportFailure(stderr, prepared.args.merged);
-    core.merge.validation.validate(arena, result) catch return merge_io.reportFailure(stderr, prepared.args.merged);
     atomic_file.replace(
         io,
         arena,

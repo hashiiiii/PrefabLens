@@ -35,6 +35,7 @@ pub fn choose(git: Git, env: *std.process.Environ.Map, path: []const u8, ours: [
     // Explicit whole sides still need syntax and structure validation. No
     // individual ancestor can establish schema evidence when history is unknown.
     _ = try core.merge.build(git.arena, bytes, bytes, bytes);
+    try core.merge.validation.validateForPath(git.arena, bytes, path);
     return bytes;
 }
 

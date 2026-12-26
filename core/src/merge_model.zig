@@ -1,3 +1,4 @@
+const std = @import("std");
 const model = @import("model.zig");
 const source = @import("source.zig");
 
@@ -94,7 +95,24 @@ pub const Operation = struct {
     resolution: Resolution,
     dependencies: []const AtomicId = &.{},
     review: ?ReviewMetadata = null,
+
+    pub fn isRotation(self: Operation) bool {
+        const id = self.identity;
+        if (self.kind == .field) return isTransformRotation(id.document, id.property_path);
+        if (self.kind != .prefab_override or id.override_kind != .property) return false;
+        const path = id.property_path;
+        const name = if (std.mem.indexOfScalar(u8, path, '.')) |end| path[0..end] else path;
+        return isRotationName(name);
+    }
 };
+
+pub fn isTransformRotation(doc: DocumentId, path: []const u8) bool {
+    return (doc.class_id == 4 or doc.class_id == 224) and isRotationName(path);
+}
+
+fn isRotationName(path: []const u8) bool {
+    return std.mem.eql(u8, path, "m_LocalRotation") or std.mem.eql(u8, path, "m_LocalEulerAnglesHint");
+}
 
 pub const AtomicOperation = struct {
     id: AtomicId,

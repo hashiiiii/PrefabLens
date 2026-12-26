@@ -478,6 +478,7 @@ pub fn build(
     resolution: core.merge.Resolution,
     plan: ?*const core.merge.MergePlan,
 ) !Model {
+    if (operation.isRotation() and plan != null) return buildRotation(arena, plan.?, operation, resolution);
     if (operation.kind == .prefab_override) return buildPrefabOverride(arena, operation, resolution);
     if (operation.kind == .sequence_order or keyedPairSequenceSupported(operation)) return buildSequenceOrder(arena, operation, resolution, plan);
     if (operation.kind == .reparent) return buildReparent(arena, operation, resolution, plan);
@@ -521,6 +522,43 @@ pub fn build(
     };
     try builder.walk(&.{}, "", roots);
     return .{ .documents = documents, .rows = try builder.rows.toOwnedSlice(arena) };
+}
+
+fn rotationNode(member: *const core.merge.Operation, side: core.merge.Side) ?*const Node {
+    const value = member.values.get(side) orelse return null;
+    const node = value.node orelse return null;
+    // A newly inserted override owns its whole list entry; an edited one
+    // already points at the scalar payload of that entry.
+    if (member.kind == .prefab_override and node.* == .map) return node.get("value");
+    return node;
+}
+
+fn buildRotation(
+    arena: std.mem.Allocator,
+    plan: *const core.merge.MergePlan,
+    operation: *const core.merge.Operation,
+    resolution: core.merge.Resolution,
+) !Model {
+    var builder: Builder = .{ .arena = arena, .documents = @splat(null) };
+    for (plan.operations) |*member| {
+        if (member.atomic_id != operation.atomic_id) continue;
+        const key = member.identity.property_path;
+        const path = try arena.dupe(properties.Segment, &.{.{ .key = key }});
+        // Keep the axis visible even in a narrow property column.
+        const hint = "m_LocalEulerAnglesHint";
+        const label = if (std.mem.startsWith(u8, key, hint))
+            try std.fmt.allocPrint(arena, "Euler hint{s}", .{key[hint.len..]})
+        else
+            try core.displayPropertyPath(arena, key);
+        const choice = if (resolution == .remove) member.resolution else resolution;
+        try builder.walk(path, label, .{
+            rotationNode(member, .base),
+            rotationNode(member, .ours),
+            rotationNode(member, .theirs),
+            if (choice == .take) rotationNode(member, choice.take) else null,
+        });
+    }
+    return .{ .documents = @splat(null), .rows = try builder.rows.toOwnedSlice(arena) };
 }
 
 fn buildPrefabOverride(
@@ -1012,4 +1050,25 @@ test "merge TUI: custom item Result shows each edited field" {
     // The table must reflect the full Result map, including its edited automatic field.
     try std.testing.expectEqualStrings("2", try model.text(arena, 0, 3));
     try std.testing.expectEqualStrings("5", try model.text(arena, 1, 3));
+}
+
+test "merge TUI: a rotation choice previews the whole sparse override, not the first axis" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const target = "\n    - target: {fileID: 40, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: m_LocalRotation.";
+    const suffix = "\n      value: 1\n      objectReference: {fileID: 0}\n";
+    var fixture = try core.merge.buildForReview(arena, prefix ++ " []\n", prefix ++ target ++ "x" ++ suffix, prefix ++ target ++ "y" ++ suffix, .{});
+    const op = for (fixture.plan.operations) |*member| {
+        if (member.isRotation() and member.values.ours != null) break member;
+    } else return error.TestUnexpectedResult;
+    // Without the Y row, taking Theirs would look like deleting the rotation.
+    const preview = try build(arena, op, .{ .take = .theirs }, &fixture.plan);
+    try std.testing.expectEqual(@as(usize, 2), preview.rows.len);
+    for (preview.rows, 0..) |row, i| {
+        const ours = std.mem.endsWith(u8, row.label, ".x");
+        try std.testing.expectEqualStrings(if (ours) "1" else "—", try preview.text(arena, i, 1));
+        try std.testing.expectEqualStrings(if (ours) "" else "1", try preview.text(arena, i, 3));
+    }
 }

@@ -126,6 +126,8 @@ pub fn build(arena: std.mem.Allocator, fd: diffmod.FlatDiff) !model.DiffResult {
         });
     }
 
+    try @import("tree_hierarchy.zig").addChanges(arena, fd, &idx, &obj_by_id);
+
     // Assemble parent-child links.
     var children_of = std.AutoHashMap(i64, std.ArrayList(i64)).init(arena);
     var roots_ids: std.ArrayList(i64) = .empty;

@@ -103,9 +103,9 @@ pub const ObjectKind = enum { game_object, prefab_instance };
 // reference each other.
 pub const max_prefab_nesting = 8;
 
-// Per-(target, propertyPath) override diff for a PrefabInstance.
+// Object-level changes and per-(target, propertyPath) prefab overrides.
 pub const OverrideDiff = struct {
-    group: []const u8, // "Transform" | "GameObject" | "Overrides"
+    group: []const u8, // "Hierarchy", "Transform", "GameObject", "Overrides" or a resolved component type.
     label: []const u8, // humanized ("Position.x")
     status: Status,
     before: ?*const Node = null,
@@ -137,7 +137,6 @@ pub const ObjectDiff = struct {
     status: Status,
     // prefab_instance only: the m_SourcePrefab guid.
     source_guid: ?[]const u8 = null,
-    // prefab_instance only: override diff keyed by (target, propertyPath).
     overrides: []OverrideDiff = &.{},
     components: []ComponentDiff,
     children: []ObjectDiff,

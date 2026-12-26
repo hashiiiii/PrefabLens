@@ -426,6 +426,7 @@ pub const FlatDiff = struct {
     unresolved_guids: [][]const u8,
     before: []model.Document,
     after: []model.Document,
+    before_by_id: std.AutoHashMap(i64, *model.Document),
 };
 
 fn buildIndex(arena: std.mem.Allocator, docs: []model.Document) !std.AutoHashMap(i64, *model.Document) {
@@ -507,6 +508,7 @@ pub fn computeParsed(arena: std.mem.Allocator, before: []model.Document, after: 
     return .{
         .docs = try docs.toOwnedSlice(arena),
         .unresolved_guids = guids.keys(),
+        .before_by_id = before_idx,
         .before = before,
         .after = after,
     };

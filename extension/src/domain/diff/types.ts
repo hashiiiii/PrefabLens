@@ -11,7 +11,7 @@ export function isRefValue(value: FieldValue): value is RefValue {
 export type FieldDiff = { path: string; status: Status; before: FieldValue; after: FieldValue };
 
 export type OverrideDiff = {
-  group: string; // "Transform" | "GameObject" | "Overrides"
+  group: string; // "Hierarchy", "Transform", "GameObject", "Overrides" or a resolved component type.
   label: string; // already humanized ("Position.x")
   status: Status;
   before: FieldValue;

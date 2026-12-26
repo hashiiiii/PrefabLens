@@ -365,3 +365,56 @@ test "fixture: quoted array changes include the entire scalar and folded continu
         try testing.expectEqualStrings(case.after_value, field.after.?.scalar);
     }
 }
+
+test "fixture: reparenting remains visible under the new parent without child-list noise" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const before = @embedFile("testdata/merge/reparent-one-side/base.prefab");
+    const after = @embedFile("testdata/merge/reparent-one-side/theirs.prefab");
+    const res = try root.diffBytes(arena, before, after);
+    try testing.expectEqual(@as(usize, 1), res.roots.len);
+    // Both parent lists changed, but only Child moved.
+    try testing.expectEqual(@as(usize, 1), res.roots[0].children.len);
+    const parent = res.roots[0].children[0];
+    try testing.expectEqualStrings("Parent B", parent.name);
+    try testing.expectEqual(model.Status.unchanged, parent.status);
+    try testing.expectEqual(@as(usize, 1), parent.children.len);
+    const child = parent.children[0];
+    try testing.expectEqualStrings("Child", child.name);
+    try testing.expectEqual(model.Status.modified, child.status);
+    try testing.expectEqual(@as(usize, 1), child.overrides.len);
+    const change = child.overrides[0];
+    try testing.expectEqualStrings("Parent", change.label);
+    try testing.expectEqualStrings("Parent A", change.before.?.scalar);
+    try testing.expectEqualStrings("Parent B", change.after.?.scalar);
+}
+
+test "fixture: sibling indices reflect swaps but not shifts caused by membership changes" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const before = @embedFile("testdata/merge/sequence-reorder-one-side/base.prefab");
+    const after = @embedFile("testdata/merge/sequence-reorder-one-side/ours.prefab");
+    const res = try root.diffBytes(arena, before, after);
+    try testing.expectEqual(@as(usize, 1), res.roots.len);
+    const children = res.roots[0].children;
+    // Preserve the new Unity order, pruning C rather than reporting all three children.
+    try testing.expectEqual(@as(usize, 2), children.len);
+    for (children, [_][]const u8{ "B", "A" }, [_][]const u8{ "1", "0" }, [_][]const u8{ "0", "1" }) |child, name, from, to| {
+        try testing.expectEqualStrings(name, child.name);
+        try testing.expectEqual(@as(usize, 1), child.overrides.len);
+        const change = child.overrides[0];
+        try testing.expectEqualStrings("Sibling Index", change.label);
+        try testing.expectEqualStrings(from, change.before.?.scalar);
+        try testing.expectEqualStrings(to, change.after.?.scalar);
+    }
+    // Removing A changes B and C's index but not their relative order.
+    const start = std.mem.indexOf(u8, before, "--- !u!1 &110").?;
+    const end = std.mem.indexOf(u8, before, "--- !u!1 &120").?;
+    const removed = try std.mem.concat(arena, u8, &.{ before[0..start], before[end..] });
+    const without_a = try std.mem.replaceOwned(u8, arena, removed, "  - {fileID: 410}\n", "");
+    const deletion = try root.diffBytes(arena, before, without_a);
+    try testing.expectEqual(@as(usize, 1), deletion.roots[0].children.len);
+    try testing.expectEqualStrings("A", deletion.roots[0].children[0].name);
+}

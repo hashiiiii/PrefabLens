@@ -1099,3 +1099,44 @@ test "collection public schema change permits an explicit selected scalar side" 
     try resolve(arena, &built.plan, id, .{ .take = .theirs });
     try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
 }
+
+test "parallel dictionary reorder cannot redirect a value edit" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  Stats:\n    m_Keys:\n";
+    // Equal initial values make a reorder invisible to an independent array merge.
+    const base = prefix ++ "    - HP\n    - MP\n    m_Values:\n    - Normal\n    - Normal\n";
+    const ours = prefix ++ "    - MP\n    - HP\n    m_Values:\n    - Normal\n    - Normal\n";
+    const theirs = prefix ++ "    - HP\n    - MP\n    m_Values:\n    - High\n    - Normal\n";
+    var strict = try buildWithContext(arena, base, ours, theirs, .{ .require_script_schema = true });
+    try testing.expectEqual(@as(usize, 1), strict.plan.unresolvedCount());
+    try testing.expectEqualStrings("Stats", strict.plan.operations[0].property_path);
+    try resolve(arena, &strict.plan, strict.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &strict.plan));
+
+    const typed = try collectionTestContext(.{ .path = "Stats", .kind = .dictionary }, arena);
+    for ([_]@import("merge_context.zig").Context{ .{}, typed }) |context| {
+        const merged = try buildWithContext(arena, base, ours, theirs, context);
+        const parsed = try merge_planner.parseMergeSide(arena, try finish(arena, &merged.plan));
+        const stats = parsed.documents[0].body.get("Stats").?;
+        try testing.expectEqualStrings("MP", stats.get("m_Keys").?.seq[0].scalar);
+        try testing.expectEqualStrings("Normal", stats.get("m_Values").?.seq[0].scalar);
+        try testing.expectEqualStrings("HP", stats.get("m_Keys").?.seq[1].scalar);
+        try testing.expectEqualStrings("High", stats.get("m_Values").?.seq[1].scalar);
+    }
+}
+
+test "document-level parallel fields reject independent edits to the same dictionary" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  m_Keys: ";
+    const base = prefix ++ "[HP, MP]\n  m_Values: [Normal, Normal]\n";
+    const ours = prefix ++ "[MP, HP]\n  m_Values: [Normal, Normal]\n";
+    const theirs = prefix ++ "[HP, MP]\n  m_Values: [High, Normal]\n";
+    // A document body has no parent entry span to replace as a keyed collection.
+    try testing.expectError(error.UnsupportedStructure, build(arena, base, ours, theirs));
+    const unrelated = try build(arena, base, ours, base ++ "  version: 2\n");
+    try testing.expectEqualStrings(ours ++ "  version: 2\n", try finish(arena, &unrelated.plan));
+}

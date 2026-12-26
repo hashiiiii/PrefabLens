@@ -206,6 +206,7 @@ pub fn replaceEntry(
         }
     }
     const original_bytes = ours.nodeBytes(original) orelse entry.value.bytes(ours.bytes);
+    const block_map = original.* == .map and !std.mem.startsWith(u8, std.mem.trimStart(u8, original_bytes, " \r\n"), "{");
     const block_sequence = original.* == .seq and !std.mem.startsWith(u8, std.mem.trimStart(u8, original_bytes, " \r\n"), "[");
     var output: std.ArrayList(u8) = .empty;
     if (result.* == .seq and result.seq.len > 0 and block_sequence) {
@@ -240,8 +241,8 @@ pub fn replaceEntry(
         try output.appendSlice(arena, ours.bytes[span.start..value_span.start]);
         if (value_span.start > span.start and ours.bytes[value_span.start - 1] == ':') try output.append(arena, ' ');
         try output.appendSlice(arena, value);
-        if (block_sequence) {
-            // The value span is empty on the header of an indentation-based sequence.
+        if (block_sequence or block_map) {
+            // Only the header suffix belongs after a flow replacement; the indented children are obsolete.
             try output.appendSlice(arena, ours.bytes[value_span.end..lineEnd(ours.bytes, entry.key.start)]);
         } else try output.appendSlice(arena, ours.bytes[value_span.end..span.end]);
     }

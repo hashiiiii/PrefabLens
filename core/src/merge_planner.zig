@@ -1,5 +1,6 @@
 const std = @import("std");
 const binding = @import("merge_binding.zig");
+const dictionary = @import("merge_dictionary.zig");
 const merge_identity = @import("merge_identity.zig");
 const merge_order = @import("merge_order.zig");
 const merge_model = @import("merge_model.zig");
@@ -1171,6 +1172,15 @@ fn validateComponentOwners(
     }
 }
 
+fn hasParallelFields(nodes: DocumentNodes) bool {
+    return dictionary.hasParallelFields(nodes.base) or dictionary.hasParallelFields(nodes.ours) or dictionary.hasParallelFields(nodes.theirs);
+}
+
+fn equalParallelFields(a: ?*const model.Node, b: ?*const model.Node) bool {
+    return equalOptional(model.Node.get(a, "m_Keys"), model.Node.get(b, "m_Keys")) and
+        equalOptional(model.Node.get(a, "m_Values"), model.Node.get(b, "m_Values"));
+}
+
 fn collectMapFields(
     arena: std.mem.Allocator,
     operations: *std.ArrayList(merge_model.Operation),
@@ -1184,6 +1194,11 @@ fn collectMapFields(
     theirs_file: source.ParsedFile,
     component_owners: ComponentOwnerIndexes,
 ) merge_model.Error!void {
+    // The document itself has no field span for a collection binding. Only
+    // decompose its parallel arrays when the pair can be taken from one side.
+    if (parent_path.len == 0 and hasParallelFields(nodes) and
+        !equalParallelFields(nodes.base, nodes.ours) and !equalParallelFields(nodes.base, nodes.theirs) and
+        !equalParallelFields(nodes.ours, nodes.theirs)) return error.UnsupportedStructure;
     const base_entries = mapEntries(nodes.base);
     const ours_entries = mapEntries(nodes.ours);
     const theirs_entries = mapEntries(nodes.theirs);
@@ -1268,7 +1283,8 @@ fn collectField(
         try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
 
     const collection_schema = binding.schema(component_owners.collection_state.?.context, document_id, property_path, .{ base_file, ours_file, theirs_file });
-    if ((hasSequence(nodes) or collection_schema.field != null or collection_schema.conflict) and merge_identity.sequenceKind(document_id.class_id, property_path) == null) {
+    // Independent array plans can assign a value edit to a different key after a reorder.
+    if ((hasSequence(nodes) or hasParallelFields(nodes) or collection_schema.field != null or collection_schema.conflict) and merge_identity.sequenceKind(document_id.class_id, property_path) == null) {
         return binding.collect(arena, component_owners.collection_state.?, operations, atomic_operations, document_id, property_path, hierarchy_path, .{ .base = nodes.base, .ours = nodes.ours, .theirs = nodes.theirs }, .{ base_file, ours_file, theirs_file });
     }
     if (hasMap(nodes)) {

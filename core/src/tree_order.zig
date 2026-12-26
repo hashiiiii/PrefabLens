@@ -15,7 +15,7 @@ const Index = tree_chain.Index;
 // Unity 2022.2+ scenes list root transforms in Hierarchy order in a SceneRoots document.
 const scene_roots_class_id = 1660057539;
 
-fn sceneRootsDoc(fd: diffmod.FlatDiff) ?*model.Document {
+pub fn sceneRootsDoc(fd: diffmod.FlatDiff) ?*model.Document {
     // After side preferred: it reflects the current Hierarchy.
     for (fd.after) |*d| if (d.class_id == scene_roots_class_id) return d;
     for (fd.before) |*d| if (d.class_id == scene_roots_class_id) return d;
@@ -54,7 +54,7 @@ pub fn orderChildren(arena: std.mem.Allocator, idx: *Index, parent_id: i64, list
     try orderByTransformRefs(arena, idx, kids.seq, list);
 }
 
-fn rootOrderOf(idx: *Index, id: i64) ?i64 {
+pub fn rootOrderOf(idx: *Index, id: i64) ?i64 {
     const doc = idx.structuralDoc(id) orelse return null;
     if (doc.class_id == 1001) {
         const s = tree_chain.modificationValue(idx, id, "m_RootOrder") orelse return null;
@@ -442,4 +442,56 @@ test "tree: removed child sorts after siblings present in m_Children" {
     try testing.expectEqual(@as(i64, 3), parent.children[1].file_id);
     try testing.expectEqual(@as(i64, 9), parent.children[2].file_id);
     try testing.expectEqual(model.Status.removed, parent.children[2].status);
+}
+
+test "tree: component order distinguishes duplicate types and ignores a new neighbor" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!1 &1\nGameObject:\n  m_Name: Player\n  m_Component:\n  - component: {fileID: 4}\n";
+    const a = "  - component: {fileID: 21}\n";
+    const b = "  - component: {fileID: 22}\n";
+    const docs = "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n" ++
+        "--- !u!114 &21\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n" ++
+        "--- !u!114 &22\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n";
+    // A lookup by type cannot tell these two components apart. Their IDs can.
+    const before = head ++ a ++ b ++ docs;
+    const moved = try root.diffBytes(arena, before, head ++ b ++ a ++ docs);
+    try testing.expectEqual(@as(usize, 1), moved.roots.len);
+    const rows = moved.roots[0].overrides;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expect(!std.mem.eql(u8, rows[0].label, rows[1].label));
+    for (rows) |row| {
+        const first = std.mem.indexOf(u8, row.label, "#21") != null;
+        try testing.expectEqualStrings(if (first) "1" else "2", row.before.?.scalar);
+        try testing.expectEqualStrings(if (first) "2" else "1", row.after.?.scalar);
+    }
+    const added = try root.diffBytes(arena, before, head ++ "  - component: {fileID: 23}\n" ++ a ++ b ++ docs ++
+        "--- !u!114 &23\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n");
+    try testing.expectEqual(@as(usize, 0), added.roots[0].overrides.len);
+    try testing.expectEqual(@as(usize, 1), added.roots[0].components.len);
+}
+
+test "tree: legacy root moves use relative Unity order, not document order or membership shifts" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const x = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n" ++
+        "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n  m_RootOrder: ";
+    const y = "--- !u!1 &2\nGameObject:\n  m_Component:\n  - component: {fileID: 5}\n" ++
+        "--- !u!4 &5\nTransform:\n  m_GameObject: {fileID: 2}\n  m_Father: {fileID: 0}\n  m_RootOrder: ";
+    const before = x ++ "0\n" ++ y ++ "1\n";
+    const moved = try root.diffBytes(arena, before, x ++ "1\n" ++ y ++ "0\n");
+    try testing.expectEqual(@as(usize, 2), moved.roots.len);
+    try testing.expectEqual(@as(i64, 2), moved.roots[0].file_id);
+    const change = moved.roots[0].overrides[0];
+    try testing.expectEqualStrings("Sibling Index", change.label);
+    try testing.expectEqualStrings("1", change.before.?.scalar);
+    try testing.expectEqualStrings("0", change.after.?.scalar);
+    // No relative move when Unity rewrites document order or deletes the first root.
+    const shuffled = try root.diffBytes(arena, before, y ++ "1\n" ++ x ++ "0\n");
+    try testing.expectEqual(@as(usize, 0), shuffled.roots.len);
+    const removed = try root.diffBytes(arena, before, y ++ "0\n");
+    try testing.expectEqual(@as(usize, 1), removed.roots.len);
+    try testing.expectEqual(@as(i64, 1), removed.roots[0].file_id);
 }

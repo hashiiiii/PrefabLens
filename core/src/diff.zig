@@ -285,6 +285,51 @@ test "diff: dictionary pairs and parallel keys match by key not index" {
     try testing.expect(!saw_index);
 }
 
+test "diff: dictionary fields outside the key and value survive comparison and enumeration" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const before =
+        \\--- !u!114 &5
+        \\MonoBehaviour:
+        \\  list:
+        \\  - key: Potion
+        \\    value: 10
+        \\    heal: 5
+        \\  stats:
+        \\    m_Keys: [HP, MP]
+        \\    m_Values: [100, 20]
+        \\    version: 1
+    ;
+    const after =
+        \\--- !u!114 &5
+        \\MonoBehaviour:
+        \\  list:
+        \\  - key: Potion
+        \\    value: 10
+        \\    heal: 1000
+        \\  stats:
+        \\    m_Keys: [MP, HP]
+        \\    m_Values: [20, 100]
+        \\    version: 2
+    ;
+    // Array indexes would create four spurious edits; a value-only projection hides both real edits.
+    const fields = findDoc(try compute(arena, before, after), 5).?.component.fields;
+    try testing.expectEqual(@as(usize, 2), fields.len);
+    try testing.expectEqualStrings("List[Potion].Heal", fields[0].path);
+    try testing.expectEqualStrings("5", fields[0].before.?.scalar);
+    try testing.expectEqualStrings("1000", fields[0].after.?.scalar);
+    try testing.expectEqualStrings("Stats.Version", fields[1].path);
+    try testing.expectEqualStrings("2", fields[1].after.?.scalar);
+    // Added and removed documents use a separate traversal from modified pairs.
+    inline for (.{ .{ "", after }, .{ before, "" } }) |sides| {
+        const all = findDoc(try compute(arena, sides[0], sides[1]), 5).?.component.fields;
+        try testing.expectEqual(@as(usize, 5), all.len);
+        try testing.expectEqualStrings("List[Potion].Heal", all[1].path);
+        try testing.expectEqualStrings("Stats.Version", all[4].path);
+    }
+}
+
 test "diff: dictionary reorder without value change is hidden" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -513,7 +558,7 @@ fn diffNode(
         // participate in GUID and hierarchy resolution, but need no field paths.
         if (prefix.len != 0 and inspector.isHidden(prefix)) return;
         if (try diffDictionary(arena, out, prefix, a, b)) return;
-        if (both_maps) return diffMap(arena, out, prefix, a.map, b.map);
+        if (both_maps) return diffMap(arena, out, prefix, a.map, b.map, null);
         return diffSeq(arena, out, prefix, a.seq, b.seq);
     }
     // Leaf (scalar/ref) or a change of kind.
@@ -522,15 +567,24 @@ fn diffNode(
     }
 }
 
+const parallel_fields: dictionary.PairFields = .{ .key = "m_Keys", .value = "m_Values" };
+
+fn alreadyCompared(fields: ?dictionary.PairFields, key: []const u8) bool {
+    const pair = fields orelse return false;
+    return std.mem.eql(u8, key, pair.key) or std.mem.eql(u8, key, pair.value);
+}
+
 fn diffMap(
     arena: std.mem.Allocator,
     out: *std.ArrayList(FieldDiff),
     prefix: []const u8,
     a: []model.Entry,
     b: []model.Entry,
+    projected: ?dictionary.PairFields,
 ) std.mem.Allocator.Error!void {
     // Keys in a: modified/removed or recurse
     for (a) |ea| {
+        if (alreadyCompared(projected, ea.key)) continue;
         const path = try joinKey(arena, prefix, ea.key);
         if (model.findValue(b, ea.key)) |bv| {
             try diffNode(arena, out, path, ea.value, bv);
@@ -540,6 +594,7 @@ fn diffMap(
     }
     // Keys only in b: added
     for (b) |eb| {
+        if (alreadyCompared(projected, eb.key)) continue;
         if (model.findValue(a, eb.key) == null) {
             const path = try joinKey(arena, prefix, eb.key);
             try flattenSubtree(arena, out, path, eb.value, .added);
@@ -569,6 +624,36 @@ fn diffSeq(
     }
 }
 
+// Keyed matching accounts for only the key and value. Other fields belong
+// to the matched item for pair sequences, or to the wrapper for parallel arrays.
+fn flattenSiblings(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(FieldDiff),
+    prefix: []const u8,
+    entries: []model.Entry,
+    projected: dictionary.PairFields,
+    status: Status,
+) std.mem.Allocator.Error!void {
+    for (entries) |field| {
+        if (alreadyCompared(projected, field.key)) continue;
+        try flattenSubtree(arena, out, try joinKey(arena, prefix, field.key), field.value, status);
+    }
+}
+
+fn flattenEntry(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(FieldDiff),
+    path: []const u8,
+    entry: dictionary.Entry,
+    shape: dictionary.Shape,
+    status: Status,
+) std.mem.Allocator.Error!void {
+    try flattenSubtree(arena, out, path, entry.value, status);
+    if (dictionary.pairFields(shape)) |fields| {
+        try flattenSiblings(arena, out, path, entry.item.map, fields, status);
+    }
+}
+
 fn diffDictionary(
     arena: std.mem.Allocator,
     out: *std.ArrayList(FieldDiff),
@@ -585,14 +670,18 @@ fn diffDictionary(
                 const path = try dictionary.keyPath(arena, prefix, entry.key);
                 if (dictionary.find(after, entry.key)) |matched| {
                     try diffNode(arena, out, path, entry.value, matched.value);
+                    if (dictionary.pairFields(shape)) |fields| {
+                        try diffMap(arena, out, path, entry.item.map, matched.item.map, fields);
+                    }
                 } else {
-                    try flattenSubtree(arena, out, path, entry.value, .removed);
+                    try flattenEntry(arena, out, path, entry, shape, .removed);
                 }
             }
             for (after) |entry| {
                 if (dictionary.contains(before, entry.key)) continue;
-                try flattenSubtree(arena, out, try dictionary.keyPath(arena, prefix, entry.key), entry.value, .added);
+                try flattenEntry(arena, out, try dictionary.keyPath(arena, prefix, entry.key), entry, shape, .added);
             }
+            if (shape == .parallel) try diffMap(arena, out, prefix, a.map, b.map, parallel_fields);
             return true;
         },
     }
@@ -639,8 +728,9 @@ fn flattenSubtree(
         .shape => |shape| {
             if ((try dictionary.entries(arena, node, shape))) |list| {
                 for (list) |entry| {
-                    try flattenSubtree(arena, out, try dictionary.keyPath(arena, prefix, entry.key), entry.value, status);
+                    try flattenEntry(arena, out, try dictionary.keyPath(arena, prefix, entry.key), entry, shape, status);
                 }
+                if (shape == .parallel) try flattenSiblings(arena, out, prefix, node.map, parallel_fields, status);
                 return;
             }
         },

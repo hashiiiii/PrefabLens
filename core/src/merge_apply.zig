@@ -13,6 +13,7 @@ pub const Patch = struct {
     replacement: []const u8,
     atomic_id: merge_model.AtomicId,
     order: usize = 0,
+    line_ending: ?[]const u8 = null,
 };
 
 pub const ResolutionValue = union(enum) {
@@ -29,24 +30,32 @@ pub fn applyPatches(
     const patches = try arena.dupe(Patch, input);
     std.mem.sort(Patch, patches, {}, struct {
         fn lessThan(_: void, a: Patch, b: Patch) bool {
-            if (a.span.start != b.span.start) return a.span.start > b.span.start;
-            const same_offset_inserts = a.span.start == a.span.end and
-                b.span.start == b.span.end;
-            if (same_offset_inserts and a.order != b.order) return a.order > b.order;
-            if (a.atomic_id != b.atomic_id) return a.atomic_id > b.atomic_id;
-            return a.order > b.order;
+            if (a.span.start != b.span.start) return a.span.start < b.span.start;
+            if (a.span.end != b.span.end) return a.span.end < b.span.end;
+            if (a.span.start == a.span.end and a.order != b.order) return a.order < b.order;
+            if (a.atomic_id != b.atomic_id) return a.atomic_id < b.atomic_id;
+            return a.order < b.order;
         }
     }.lessThan);
-    var previous_start = original.len;
+    var cursor: usize = 0;
     var output = try std.ArrayList(u8).initCapacity(arena, original.len);
-    try output.appendSlice(arena, original);
     for (patches) |patch| {
         if (patch.span.start > patch.span.end or
-            patch.span.end > previous_start or
+            patch.span.start < cursor or
             patch.span.end > original.len) return error.InvalidMerge;
-        try output.replaceRange(arena, patch.span.start, patch.span.end - patch.span.start, patch.replacement);
-        previous_start = patch.span.start;
+        try output.appendSlice(arena, original[cursor..patch.span.start]);
+        // Several entries can share an offset. Only the emitted prefix tells us
+        // whether the preceding entry (possibly another patch) ended its line.
+        if (patch.line_ending) |ending| {
+            if (output.items.len != 0 and output.items[output.items.len - 1] != '\n') try output.appendSlice(arena, ending);
+        }
+        try output.appendSlice(arena, patch.replacement);
+        cursor = patch.span.end;
+        if (patch.line_ending) |ending| {
+            if (cursor < original.len and !std.mem.endsWith(u8, patch.replacement, "\n")) try output.appendSlice(arena, ending);
+        }
     }
+    try output.appendSlice(arena, original[cursor..]);
     return output.toOwnedSlice(arena);
 }
 
@@ -99,7 +108,13 @@ pub fn applyResolved(
             }
         }
         if (try @import("merge_binding.zig").replacement(arena, plan, collection, require_all)) |replacement| {
-            try patches.append(arena, .{ .span = replacement.span, .replacement = replacement.bytes, .atomic_id = 0, .order = @import("merge_binding.zig").patchOrder(plan, collection) });
+            try patches.append(arena, .{
+                .span = replacement.span,
+                .replacement = replacement.bytes,
+                .atomic_id = 0,
+                .order = @import("merge_binding.zig").patchOrder(plan, collection),
+                .line_ending = if (collection.original == null) plan.ours.lineEndingAt(replacement.span.start) else null,
+            });
         }
     }
     return applyPatches(arena, plan.ours.bytes, patches.items);
@@ -231,6 +246,7 @@ fn appendPatch(
     const insert_at = try insertionOffset(plan, operation);
     try patches.append(arena, .{
         .span = .{ .start = insert_at, .end = insert_at },
+        .line_ending = plan.ours.lineEndingAt(insert_at),
         .replacement = inserted,
         .atomic_id = operation.atomic_id,
         .order = entry.whole.start,
@@ -840,7 +856,7 @@ fn appendPrefabItemFieldPatch(
             .remove => "",
             .custom => |input| input,
         };
-        return appendRelativePatch(arena, patches, operation, item_span, absolute_span, replacement);
+        return appendRelativePatch(arena, patches, operation, item_span, absolute_span, replacement, null);
     }
 
     const selected_value = selected orelse switch (operation.resolution) {
@@ -878,6 +894,7 @@ fn appendPrefabItemFieldPatch(
         item_span,
         .{ .start = insert_at, .end = insert_at },
         inserted,
+        plan.ours.lineEndingAt(insert_at),
     );
 }
 
@@ -888,6 +905,7 @@ fn appendRelativePatch(
     item_span: source.Span,
     absolute_span: source.Span,
     replacement: []const u8,
+    line_ending: ?[]const u8,
 ) merge_model.Error!void {
     if (absolute_span.start < item_span.start or absolute_span.end > item_span.end)
         return error.UnsupportedStructure;
@@ -896,6 +914,7 @@ fn appendRelativePatch(
             .start = absolute_span.start - item_span.start,
             .end = absolute_span.end - item_span.start,
         },
+        .line_ending = line_ending,
         .replacement = replacement,
         .atomic_id = operation.atomic_id,
         .order = operation.id,
@@ -1291,6 +1310,7 @@ fn appendDocumentPatch(
             return error.InvalidMerge;
         return patches.append(arena, .{
             .span = .{ .start = plan.ours.bytes.len, .end = plan.ours.bytes.len },
+            .line_ending = plan.ours.lineEndingAt(plan.ours.bytes.len),
             .replacement = value,
             .atomic_id = operation.atomic_id,
             .order = documentInsertionOrder(plan, operation, insertion_side),
@@ -1313,6 +1333,7 @@ fn appendDocumentPatch(
         plan.ours.bytes.len;
     try patches.append(arena, .{
         .span = .{ .start = insert_at, .end = insert_at },
+        .line_ending = plan.ours.lineEndingAt(insert_at),
         .replacement = inserted.bytes,
         .atomic_id = operation.atomic_id,
         .order = documentInsertionOrder(plan, operation, insertion_side),
@@ -1789,4 +1810,30 @@ test "merge apply: rejects a dependency cycle" {
     plan.atomic_operations[1].dependencies = try arena.dupe(merge_model.AtomicId, &.{0});
 
     try testing.expectError(error.InvalidMerge, applyResolved(arena, &plan, false));
+}
+
+test "merge apply: field insertions separate an unterminated last line exactly once" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const merge = @import("merge.zig");
+    inline for (.{ "\n", "\r\n" }) |eol| {
+        const prefix = "--- !u!21 &1" ++ eol ++ "Material:" ++ eol ++ "  m_CustomRenderQueue: ";
+        const base = prefix ++ "-1" ++ eol;
+        const ours = prefix ++ "2000";
+        // Both insertions share an offset, even though the collection uses a separate planner.
+        const added = "  m_EnableInstancingVariants: 1" ++ eol ++ "  m_ValidKeywords: []";
+        const built = try merge.build(arena, base, ours, base ++ added);
+        try testing.expectEqualStrings(ours ++ eol ++ added, try merge.finish(arena, &built.plan));
+    }
+}
+
+test "merge validation rejects a second mapping separator in a plain scalar" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const validate = @import("merge_validate.zig").validate;
+    const prefix = "--- !u!21 &1\nMaterial:\n  m_CustomRenderQueue: ";
+    // Concatenated fields must not pass final validation as a single, different value.
+    try testing.expectError(error.InvalidMerge, validate(memory.allocator(), prefix ++ "2000  m_EnableInstancingVariants: 1\n"));
+    try validate(memory.allocator(), prefix ++ "\"label: value\"\n  url: https://example.com\n");
 }

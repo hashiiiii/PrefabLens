@@ -1068,6 +1068,16 @@ fn parseValue(p: *Parser, raw: []const u8, depth: usize) Error!*Node {
         if (s.len < 2 or s[s.len - 1] != ']') try p.diagnostics.append(arena, .invalid_flow_value);
         break :blk try parseFlowSeq(p, s, depth);
     } else blk: {
+        // A plain scalar cannot contain another mapping separator. Otherwise
+        // two joined field lines could pass merge validation as a single value.
+        if (s[0] != '\'' and s[0] != '"') {
+            for (s, 0..) |c, i| {
+                if (c == ':' and (i + 1 == s.len or std.ascii.isWhitespace(s[i + 1]))) {
+                    try p.diagnostics.append(arena, .invalid_map_entry);
+                    break;
+                }
+            }
+        }
         const scalar = @import("yaml_scalar.zig").decode(arena, s) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidValue => {

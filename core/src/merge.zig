@@ -781,6 +781,46 @@ test "map container delete and edit resolves symmetrically" {
     }
 }
 
+test "source replacement cannot inherit edits to the previous script or prefab" {
+    const script = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: ";
+    const original = script ++ "{fileID: 1, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    // Different types in the same assembly share a GUID but have distinct file IDs.
+    const replacement = script ++ "{fileID: 2, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const instance = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const old_source = "  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const new_source = "  m_SourcePrefab: {fileID: 100100000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+    const override = "\n    - target: {fileID: 400000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n" ++
+        "      propertyPath: m_LocalPosition.x\n      value: 7\n      objectReference: {fileID: 0}\n";
+
+    inline for (.{
+        .{ original, replacement, original ++ "  oldOnlyBonus: 80\n" },
+        .{ instance ++ " []\n" ++ old_source, instance ++ " []\n" ++ new_source, instance ++ override ++ old_source },
+    }) |inputs| {
+        var memory = std.heap.ArenaAllocator.init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        const base, const replaced, const edited = inputs;
+        inline for (.{ .{ replaced, edited }, .{ edited, replaced } }) |sides| {
+            const ours, const theirs = sides;
+            var built = try buildForReview(arena, base, ours, theirs, .{});
+            try testing.expectEqual(@as(usize, 1), built.plan.unresolvedCount());
+            try testing.expectEqual(@as(usize, 1), built.plan.operations.len);
+            try testing.expectEqual(merge_model.OperationKind.document, built.plan.operations[0].kind);
+            // A choice must not leave even a single automatic child patch from the other source.
+            try resolve(arena, &built.plan, 0, .{ .take = .ours });
+            try testing.expectEqualStrings(ours, try finish(arena, &built.plan));
+            try resolve(arena, &built.plan, 0, .{ .take = .theirs });
+            try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+        }
+
+        // Independent changes elsewhere in the file are still safe to combine.
+        const before = "--- !u!21 &2\nMaterial:\n  m_Name: Blue\n";
+        const after = "--- !u!21 &2\nMaterial:\n  m_Name: Green\n";
+        const clean = try build(arena, base ++ before, base ++ after, replaced ++ before);
+        try testing.expectEqualStrings(replaced ++ after, try finish(arena, &clean.plan));
+    }
+}
+
 test "component document custom resolution keeps its owner membership" {
     const support = @import("merge_test_support.zig");
     const fixture = support.load("component-delete-edit", true);

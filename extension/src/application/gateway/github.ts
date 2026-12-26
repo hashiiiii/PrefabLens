@@ -1,9 +1,7 @@
 import type { Result } from "../../domain/result";
 
 export type GithubFailure =
-  | { kind: "auth-failed" }
-  | { kind: "rate-limited"; retryAfterMs?: number }
-  | { kind: "fetch-failed" };
+  { kind: "auth-failed" } | { kind: "rate-limited"; retryAfterMs?: number } | { kind: "fetch-failed" };
 
 export function isRateLimited(e: unknown): e is Extract<GithubFailure, { kind: "rate-limited" }> {
   return typeof e === "object" && e !== null && "kind" in e && e.kind === "rate-limited";

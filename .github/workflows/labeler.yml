@@ -1,15 +1,18 @@
 name: Labeler
 
+# The path-scoped event policy in .github/policies/labeler.json requires a
+# locked action. Keep label configuration on the base branch; never check out PR code.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
   label:
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/labeler@v7.0.0

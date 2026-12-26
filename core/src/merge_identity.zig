@@ -54,6 +54,13 @@ pub fn standaloneScript(document: model.Document) bool {
     return owner.guid == null and owner.file_id == 0;
 }
 
+pub fn managedRefIds(document: model.Document) ?*const model.Node {
+    const registry = document.body.get("references") orelse return null;
+    const version = model.Node.asScalar(registry.get("version")) orelse return null;
+    if (!std.mem.eql(u8, version, "2")) return null;
+    return registry.get("RefIds");
+}
+
 pub fn componentOwners(
     arena: std.mem.Allocator,
     documents: []const model.Document,

@@ -107,8 +107,7 @@ fn buildWithOptions(
         try merge_planner.buildSemanticWithContext(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyTheirsCoverage(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyOursDocumentCoverage(&plan);
-    const partial = try merge_apply.applyResolved(arena, &plan, false);
-    try merge_validate.validate(arena, partial);
+    const partial = try merge_apply.validatedPartial(arena, &plan);
     return .{
         .plan = plan,
         .partial = partial,

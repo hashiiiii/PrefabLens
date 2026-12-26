@@ -1126,3 +1126,17 @@ test "parallel dictionary reorder cannot redirect a value edit" {
         try testing.expectEqualStrings("High", stats.get("m_Values").?.seq[1].scalar);
     }
 }
+
+test "document-level parallel fields reject independent edits to the same dictionary" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  m_Keys: ";
+    const base = prefix ++ "[HP, MP]\n  m_Values: [Normal, Normal]\n";
+    const ours = prefix ++ "[MP, HP]\n  m_Values: [Normal, Normal]\n";
+    const theirs = prefix ++ "[HP, MP]\n  m_Values: [High, Normal]\n";
+    // A document body has no parent entry span to replace as a keyed collection.
+    try testing.expectError(error.UnsupportedStructure, build(arena, base, ours, theirs));
+    const unrelated = try build(arena, base, ours, base ++ "  version: 2\n");
+    try testing.expectEqualStrings(ours ++ "  version: 2\n", try finish(arena, &unrelated.plan));
+}

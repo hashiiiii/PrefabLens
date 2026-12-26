@@ -163,3 +163,35 @@ PrefabInstance:
     assert.equal(overrides[0].after.ref.guid, "srcguid");
   }
 });
+
+test("reparenting a prefab instance survives resolving a simultaneous source override", () => {
+  // The source can explain the scale edit but does not contain the scene's parent link.
+  const parent = `--- !u!1 &101
+GameObject:
+  m_Name: Parent
+  m_Component:
+  - component: {fileID: 104}
+--- !u!4 &104
+Transform:
+  m_GameObject: {fileID: 101}
+  m_Father: {fileID: 0}
+  m_Children: []
+--- !u!4 &142 stripped
+Transform:
+  m_PrefabInstance: {fileID: 1001}
+`;
+  const before = parent + VARIANT.replace("m_Modification:", "m_Modification:\n    m_TransformParent: {fileID: 0}");
+  const after = before
+    .replace("m_Children: []", "m_Children:\n  - {fileID: 142}")
+    .replace("m_TransformParent: {fileID: 0}", "m_TransformParent: {fileID: 104}")
+    .replace("value: 2", "value: 3");
+  const resolved = callDiffWithAssets(before, after, buildAssetsTlv({ srcguid: SOURCE }));
+  for (const json of [callDiff(before, after), resolved]) {
+    const child = JSON.parse(json).roots[0].children[0];
+    assert.equal(child.overrides.length, 2);
+    assert.deepEqual(child.overrides[0], {
+      group: "Hierarchy", label: "Parent", status: "modified", before: "(Root)", after: "Parent",
+    });
+    assert.equal(child.overrides[1].label, "Scale.y");
+  }
+});

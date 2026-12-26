@@ -117,6 +117,9 @@ fn expandNode(ctx: *Ctx, node: *model.ObjectDiff, docs: *std.AutoHashMap(i64, *m
 fn expandModified(ctx: *Ctx, node: *model.ObjectDiff, depth: usize) !void {
     const guid = node.source_guid orelse return;
     if (depth >= model.max_prefab_nesting or inChain(ctx, guid)) return;
+    // Hierarchy changes belong to the containing scene, not the source prefab.
+    const placement = @import("tree_hierarchy.zig").placementRows(node.overrides);
+    if (placement.len == node.overrides.len) return;
     const before_inst = documentById(ctx.fd.before, node.file_id) orelse return;
     const after_inst = documentById(ctx.fd.after, node.file_id) orelse return;
     // Expansion applies both sets of overrides to a single source. For a
@@ -140,7 +143,7 @@ fn expandModified(ctx: *Ctx, node: *model.ObjectDiff, depth: usize) !void {
     _ = try applyModifications(ctx.arena, before_inst, src_before, guid);
     const sub_fd = try diffmod.computeParsed(ctx.arena, src_before, src_after);
     for (sub_fd.unresolved_guids) |g| try ctx.guids.put(ctx.arena, g, {});
-    node.overrides = try overridesFromResolved(ctx.arena, sub_fd);
+    node.overrides = try concatOverrides(ctx.arena, placement, try overridesFromResolved(ctx.arena, sub_fd));
     const leftover = try diff_overrides.soleInstanceOverridesSkipping(ctx.arena, after_inst, .added, &applied);
     node.overrides = try concatOverrides(ctx.arena, node.overrides, leftover);
 }

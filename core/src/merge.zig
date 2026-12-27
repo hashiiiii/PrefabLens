@@ -2200,3 +2200,22 @@ test "merge rejects ambiguous YAML separators before applying either side" {
     try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items:\n  -  key: 1\n    value: 2\n"));
     try validation.validate(arena, header ++ "  items:\n  -  key: 1\n     value: [':b', '#a', ',', 'x? y']\n");
 }
+
+test "clearing a dictionary keeps independent insertions in either direction" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  items:";
+    const original = "\n  - key: A\n    value: 1\n";
+    const added = "  - key: B\n    value: 2\n";
+    const empty = header ++ " []\n";
+    const extended = header ++ original ++ added;
+    // The space before [] separates the value from the key. Unlike a comment,
+    // it cannot express an independent change to the collection header.
+    const forward = try build(arena, header ++ original, extended, empty);
+    const reverse = try build(arena, header ++ original, empty, extended);
+    try testing.expectEqualStrings(header ++ "\n" ++ added, try finish(arena, &forward.plan));
+    try testing.expectEqualStrings(header ++ " [{key: B, value: 2}]\n", try finish(arena, &reverse.plan));
+    const commented = try build(arena, header ++ original, extended, header ++ " [] # reset\n");
+    try testing.expectError(error.InvalidResolution, finish(arena, &commented.plan));
+}

@@ -409,5 +409,8 @@ fn headerBytes(arena: std.mem.Allocator, file: source.ParsedFile, n: *const mode
     const entry = file.entry_spans.get(n) orelse return null;
     const end = if (std.mem.indexOfScalarPos(u8, file.bytes, entry.key.start, '\n')) |index| index + 1 else file.bytes.len;
     if (entry.value.end > end) return null;
-    return try std.mem.concat(arena, u8, &.{ file.bytes[entry.whole.start..entry.value.start], file.bytes[entry.value.end..end] });
+    // Compare the same header that survives a block replacement. Only an
+    // inline empty sequence owns the space before its opening bracket.
+    const span = if (n.* == .seq and n.seq.len == 0) yaml.sequenceSpan(file, n) orelse entry.value else entry.value;
+    return try std.mem.concat(arena, u8, &.{ file.bytes[entry.whole.start..span.start], file.bytes[span.end..end] });
 }

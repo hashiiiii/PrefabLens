@@ -45,7 +45,7 @@ test "merge properties: empty fields preserve their source and remain editable" 
     const cleared = try edit(arena, try parse(arena, before), path, "");
     try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena, before, "'text'", ""), cleared);
     const document = try parse(arena, cleared);
-    // YAML empty has no node span; its entry still identifies the editable token position.
+    // Clearing the token must preserve the insertion point and the trailing comment.
     try std.testing.expect(document.editable(path));
     try std.testing.expectEqualStrings("", document.input(path).?);
     try std.testing.expectEqualStrings(before, try edit(arena, document, path, "'text'"));
@@ -80,22 +80,12 @@ pub const Document = struct {
         // Component ownership is resolved together with its GameObject membership.
         if (path[0] == .key and std.mem.eql(u8, path[0].key, "m_GameObject")) return false;
         const value = self.node(path) orelse return false;
-        const span = self.tokenSpan(value) orelse return false;
+        const span = self.file.node_spans.get(value) orelse return false;
         return value.* == .scalar or value.* == .ref or span.start == span.end;
     }
 
     pub fn input(self: Document, path: []const Segment) ?[]const u8 {
-        return (self.tokenSpan(self.node(path) orelse return null) orelse return null).bytes(self.file.bytes);
-    }
-
-    fn tokenSpan(self: Document, value: *const model.Node) ?source.Span {
-        if (self.file.node_spans.get(value)) |span| return span;
-        const entry = self.file.entry_spans.get(value) orelse return null;
-        if (entry.value.start != entry.value.end) return null;
-        // Blank block values parse as empty maps, but their entry retains the insertion point.
-        var position = entry.value.start;
-        if (position < self.file.bytes.len and self.file.bytes[position] == ' ') position += 1;
-        return .{ .start = position, .end = position };
+        return (self.file.node_spans.get(self.node(path) orelse return null) orelse return null).bytes(self.file.bytes);
     }
 };
 
@@ -109,9 +99,9 @@ pub fn edit(arena: std.mem.Allocator, document: Document, path: []const Segment,
     if (!document.editable(path)) return error.InvalidResolution;
     _ = try apply.parseCustomValue(arena, input);
     const before = document.node(path).?;
-    const span = document.tokenSpan(before).?;
-    const separator = if (span.start == span.end and input.len != 0 and span.start > 0 and document.file.bytes[span.start - 1] == ':') " " else "";
-    const bytes = try std.mem.concat(arena, u8, &.{ document.file.bytes[0..span.start], separator, input, document.file.bytes[span.end..] });
+    const span = document.file.node_spans.get(before).?;
+    const replacement = try document.file.tokenReplacement(arena, span, input);
+    const bytes = try std.mem.concat(arena, u8, &.{ document.file.bytes[0..span.start], replacement, document.file.bytes[span.end..] });
     const after = try parse(arena, bytes);
     const value = after.node(path) orelse return error.InvalidResolution;
     if (input.len != 0 and span.start != span.end and std.meta.activeTag(before.*) != std.meta.activeTag(value.*)) return error.InvalidResolution;

@@ -159,6 +159,8 @@ pub const State = struct {
 
     fn setWholeResult(self: *State, resolution: core.merge.Resolution) void {
         if (!self.plan.review) {
+            // Complete must not save the old choice while a new preview is visible.
+            if (self.operation().?.resolution != .unresolved) self.reopen();
             self.pending = resolution;
             return;
         }
@@ -319,6 +321,22 @@ pub const State = struct {
         return self.plan.unresolvedCount();
     }
 
+    fn reopen(self: *State) void {
+        if (self.operation()) |operation_item| {
+            const atomic_index = self.atomicIndexById(operation_item.atomic_id) orelse return;
+            for (self.plan.atomic_operations[atomic_index].operation_ids) |operation_id| {
+                const member = self.operationById(operation_id) orelse continue;
+                member.resolution = .unresolved;
+            }
+            self.pending = self.defaultPreview();
+            self.selectedDraft().pending = self.pending;
+            @memset(self.selectedDraft().chosen, false);
+            self.selectedDraft().dirty = false;
+            self.status = "";
+            self.outcome = .active;
+        }
+    }
+
     pub fn handle(self: *State, action: Action) !void {
         if (action == .abort) {
             for (self.plan.operations, self.initial_resolutions) |*operation_item, initial| {
@@ -356,7 +374,6 @@ pub const State = struct {
                         return;
                     },
                 };
-                if (!self.plan.review and operation_item.resolution != .unresolved) try self.handle(.reopen_result);
                 self.setWholeResult(.{ .custom = value });
                 self.status = "";
             },
@@ -379,7 +396,11 @@ pub const State = struct {
                     return;
                 }
                 switch (try self.selectedDependencies(operation_item)) {
-                    .ready, .invalid => {},
+                    .ready => {},
+                    .invalid => {
+                        self.status = "The selected change has invalid dependencies.";
+                        return;
+                    },
                     .unresolved => {
                         self.status = "Resolve dependent conflicts first.";
                         return;
@@ -392,7 +413,8 @@ pub const State = struct {
                     pending,
                 ) catch |err| switch (err) {
                     error.InvalidResolution, error.InvalidMerge => {
-                        operation_item.resolution = pending;
+                        self.status = "The result is invalid. Edit it or choose a side.";
+                        return;
                     },
                     else => return err,
                 };
@@ -401,19 +423,7 @@ pub const State = struct {
                 self.status = "";
                 self.advance();
             },
-            .reopen_result => if (self.operation()) |operation_item| {
-                const atomic_index = self.atomicIndexById(operation_item.atomic_id) orelse return;
-                for (self.plan.atomic_operations[atomic_index].operation_ids) |operation_id| {
-                    const member = self.operationById(operation_id) orelse continue;
-                    member.resolution = .unresolved;
-                }
-                self.pending = self.defaultPreview();
-                self.selectedDraft().pending = self.pending;
-                @memset(self.selectedDraft().chosen, false);
-                self.selectedDraft().dirty = false;
-                self.status = "";
-                self.outcome = .active;
-            },
+            .reopen_result => self.reopen(),
             .abort => unreachable,
         }
     }
@@ -821,4 +831,27 @@ test "merge UI state: review automatic field edits preserve required and unrelat
     // Whole-item Ours restores Right, while the unrelated automatic change remains accepted.
     try testing.expectEqualStrings(prefix ++ "[{left: 2, right: 1}]\n  independent: 7\n", try core.merge.finish(arena, &built.plan));
     try testing.expect(state.conflict_indices.len >= 2);
+}
+
+test "merge UI state: an invalid edit stays pending and can be corrected" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture = try conflictPlan(arena, 1);
+    var state = try State.init(arena, &fixture.plan);
+    // A rejected edit must not advance to Complete or replace the conflict with invalid YAML.
+    try state.handle(.{ .edit_result = "2\n  extra: 9" });
+    try state.handle(.apply_result);
+    try testing.expect(!state.canComplete());
+    try testing.expect(state.status.len != 0);
+    try testing.expect(fixture.plan.operations[0].resolution == .unresolved);
+    try state.handle(.{ .edit_result = "3" });
+    try state.handle(.apply_result);
+    try testing.expect(state.canComplete());
+
+    // Complete must not save a stale choice after a rejected revision.
+    try state.handle(.{ .edit_result = "4\n  extra: 9" });
+    try state.handle(.apply_result);
+    try testing.expect(!state.canComplete());
+    try testing.expectEqual(Outcome.active, state.outcome);
 }

@@ -84,10 +84,11 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, env: 
         },
     };
     const absolute = if (std.fs.path.isAbsolute(path)) path else try git.path(path);
-    const old = std.Io.Dir.cwd().readFileAlloc(io, absolute, arena, .limited(1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => "",
+    const snapshot = std.Io.Dir.cwd().readFileAlloc(io, absolute, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => return err,
     };
+    const old = snapshot orelse "";
     var attributes: std.ArrayList(u8) = .empty;
     try attributes.appendSlice(arena, old);
     if (old.len != 0 and old[old.len - 1] != '\n') try attributes.append(arena, '\n');
@@ -101,7 +102,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, env: 
         if (!found) try attributes.appendSlice(arena, line);
     }
     try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(absolute).?);
-    if (!std.mem.eql(u8, old, attributes.items)) try atomic_file.replace(io, arena, absolute, if (old.len == 0) null else old, attributes.items);
+    if (!std.mem.eql(u8, old, attributes.items)) try atomic_file.replace(io, arena, absolute, snapshot, attributes.items);
     // A system attributesFile setting would otherwise prevent Git from reading the fallback user file.
     if (default_user_path) |default| try git.ok(&.{ "config", "--global", "core.attributesFile", default });
     try git.ok(&.{ "config", config_scope, "merge.prefablens.name", "PrefabLens semantic Unity YAML merge" });

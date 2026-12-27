@@ -5,7 +5,7 @@ const source = @import("source.zig");
 const testing = std.testing;
 
 pub const Error = parser.Error || error{InvalidValue};
-pub const Replacement = struct { span: source.Span, bytes: []const u8 };
+pub const Replacement = struct { span: source.Span, bytes: []const u8, expected: ?*const model.Node };
 
 pub fn parseValue(arena: std.mem.Allocator, input: []const u8) Error!*const model.Node {
     if (std.mem.indexOfAny(u8, input, "\r\n") != null or std.mem.startsWith(u8, std.mem.trimStart(u8, input, " "), "- "))
@@ -199,7 +199,7 @@ pub fn replaceEntry(
             const bytes = selected.bytes(input.bytes);
             const needs_separator = span.end < ours.bytes.len and span.end > 0 and ours.bytes[span.end - 1] == '\n' and
                 !std.mem.endsWith(u8, bytes, "\n");
-            return .{ .span = span, .bytes = if (needs_separator)
+            return .{ .span = span, .expected = result, .bytes = if (needs_separator)
                 try std.mem.concat(arena, u8, &.{ bytes, ours.lineEndingAt(span.end - 1) })
             else
                 bytes };
@@ -246,7 +246,7 @@ pub fn replaceEntry(
             try output.appendSlice(arena, ours.bytes[value_span.end..lineEnd(ours.bytes, entry.key.start)]);
         } else try output.appendSlice(arena, ours.bytes[value_span.end..span.end]);
     }
-    return .{ .span = span, .bytes = try output.toOwnedSlice(arena) };
+    return .{ .span = span, .bytes = try output.toOwnedSlice(arena), .expected = result };
 }
 
 fn appendReconstructedItem(

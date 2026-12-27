@@ -215,11 +215,19 @@ The `merge.conflictStyle` setting and `conflict-marker-size` attribute control m
 If the text merge is clean but semantic resolution is incomplete, the driver emits a whole-file conflict block.  
 Files outside UnityYAML use Git's text or binary fallback with Git's original conflict labels.
 
+When merging into an existing file, PrefabLens keeps the local file's UTF-8 byte order mark, if present. If each input uses either LF or CRLF consistently, inserted lines use the local line ending.
+
 If both sides change a compound field differently, you may need to choose one side for the whole value. For example, PrefabLens keeps a quaternion's four components together, even in a script field or collection item. This also applies to values with the same shape, such as `Vector4`. Transform position and scale still merge by axis.
 
 PrefabLens treats a Transform or RectTransform rotation and its Euler hint as a single choice. It groups per-axis rotation overrides by prefab target and property path, including array indices.
 
+PrefabLens keeps each persistent `UnityEvent` listener's target, method, and arguments together. If one branch changes the receiver and the other changes the method, choose one version of that listener. Changes to other listeners can still merge independently.
+
+If a local file ID refers to different classes or scripts across branches, PrefabLens checks both ends of each link to that ID. One input must contain the selected target type and the link in the same field of the same source type. For example, a field that used to accept any `Component` might now require a specific script. PrefabLens matches dictionary entries by key and managed objects by ID and type, even after a reorder. This check does not verify that a method exists in the compiled script.
+
 Camera clip planes merge independently when the combined range is valid. Otherwise, choose one side's settings. The far plane must be at least 0.01 beyond the near plane. A perspective camera also needs a near plane of at least 0.01. Orthographic cameras can use negative distances.
+
+PrefabLens also checks audio and reverb distances, spotlight angles, and limits on `CharacterJoint`, `ConfigurableJoint`, `HingeJoint`, and `SliderJoint2D` components. For example, a minimum audio distance of 50 and a maximum of 10 would make Unity raise the maximum on import. PrefabLens asks you to choose one side instead. For prefab overrides, the source may supply one endpoint, so PrefabLens groups changes to the same range on the same target.
 
 The final check rejects multiple roots in a `.prefab` (not a `.unity` scene). On each GameObject, Unity permits at most one physics body (Rigidbody, Rigidbody2D or ArticulationBody) and one CharacterController. Multiple colliders are allowed, but 2D and 3D bodies or colliders cannot be mixed on the same GameObject. If the combined structure is invalid, the merge stays unresolved.
 

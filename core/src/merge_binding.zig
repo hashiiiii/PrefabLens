@@ -178,7 +178,7 @@ pub fn replacement(arena: std.mem.Allocator, plan: *const mm.MergePlan, binding:
     };
     if (result == null) {
         const original = binding.original orelse return null;
-        return .{ .span = plan.ours.completeEntrySpan(original) orelse return error.InvalidMerge, .bytes = "" };
+        return .{ .span = plan.ours.completeEntrySpan(original) orelse return error.InvalidMerge, .bytes = "", .expected = null };
     }
     var final = result.?;
     const borrowed = final == binding.plan.input.nodes.ours or final == binding.plan.input.nodes.theirs or final == binding.plan.input.nodes.base;
@@ -210,7 +210,7 @@ pub fn replacement(arena: std.mem.Allocator, plan: *const mm.MergePlan, binding:
         if (descriptor.kind == .int32_array and final.* == .scalar and final.scalar.len == 0) {
             const entry = plan.ours.entry_spans.get(original) orelse return error.InvalidMerge;
             const span = plan.ours.completeEntrySpan(original) orelse return error.InvalidMerge;
-            return .{ .span = span, .bytes = try std.mem.concat(arena, u8, &.{ plan.ours.bytes[span.start..entry.value.start], plan.ours.bytes[entry.value.end..span.end] }) };
+            return .{ .span = span, .expected = final, .bytes = try std.mem.concat(arena, u8, &.{ plan.ours.bytes[span.start..entry.value.start], plan.ours.bytes[entry.value.end..span.end] }) };
         }
     }
     return yaml.replaceEntry(arena, plan.ours, original, final, &.{ plan.ours, plan.theirs, plan.base }) catch |err| switch (err) {
@@ -379,7 +379,7 @@ fn insertReplacement(arena: std.mem.Allocator, plan: *const mm.MergePlan, bindin
     };
     const operation: mm.Operation = .{ .id = 0, .atomic_id = 0, .kind = .field, .identity = binding.identity, .hierarchy_path = "", .property_path = binding.identity.property_path, .values = .{ .base = try side(arena, binding.source_nodes.base, .{ plan.base, plan.ours, plan.theirs }), .ours = null, .theirs = try side(arena, binding.source_nodes.theirs, .{ plan.base, plan.ours, plan.theirs }) }, .resolution = .{ .take = template_side } };
     const offset = try @import("merge_apply.zig").insertionOffset(plan, &operation);
-    return .{ .span = .{ .start = offset, .end = offset }, .bytes = rendered.bytes };
+    return .{ .span = .{ .start = offset, .end = offset }, .bytes = rendered.bytes, .expected = final };
 }
 
 pub fn patchOrder(plan: *const mm.MergePlan, binding: Binding) usize {

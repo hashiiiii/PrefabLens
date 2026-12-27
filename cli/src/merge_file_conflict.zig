@@ -4,6 +4,7 @@ const core = @import("core");
 const merge_git = @import("merge_git.zig");
 const strategy = @import("git_merge_strategy.zig");
 const merge_io = @import("merge_io.zig");
+const atomic_file = @import("atomic_file.zig");
 const fallback = @import("merge_fallback.zig");
 const file_choice = @import("merge_file_choice.zig");
 const merge_tui = @import("merge_tui.zig");
@@ -26,7 +27,15 @@ const Layout = struct {
 };
 
 const Metadata = struct { bytes: []const u8, mode: []const u8 };
-const Snapshot = struct { path: []const u8, bytes: ?[]const u8, stat: ?std.Io.File.Stat };
+const Snapshot = struct {
+    path: []const u8,
+    bytes: ?[]const u8,
+    stat: ?std.Io.File.Stat,
+
+    fn original(self: Snapshot) ?atomic_file.Snapshot {
+        return .{ .bytes = self.bytes orelse return null, .stat = self.stat.? };
+    }
+};
 const Replacement = struct { path: []const u8, bytes: []const u8, mode: []const u8 };
 
 pub const ContentPrepared = struct {
@@ -324,8 +333,7 @@ fn scratchDirectory(git: Git) ![]const u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(git.io, path, git.arena);
 }
 
-fn snapshot(git: Git, path: []const u8) !Snapshot {
-    const absolute = try git.path(path);
+fn checkParents(git: Git, path: []const u8) !void {
     // Reject symlinked parent directories as well as symlinked final components.
     var parent = std.fs.path.dirname(path);
     while (parent) |directory| : (parent = std.fs.path.dirname(directory)) {
@@ -335,6 +343,11 @@ fn snapshot(git: Git, path: []const u8) !Snapshot {
         };
         if (stat.kind != .directory) return error.UnsupportedFileMode;
     }
+}
+
+fn snapshot(git: Git, path: []const u8) !Snapshot {
+    try checkParents(git, path);
+    const absolute = try git.path(path);
     const stat = std.Io.Dir.cwd().statFile(git.io, absolute, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .path = path, .bytes = null, .stat = null },
         else => return err,
@@ -397,18 +410,20 @@ fn permissions(before: Snapshot, mode: []const u8, tracked: bool) std.Io.File.Pe
 }
 
 fn replace(git: Git, before: Snapshot, bytes: []const u8, mode: std.Io.File.Permissions, exact_mode: bool) !std.Io.File.Permissions {
+    try checkParents(git, before.path);
     const absolute = try git.path(before.path);
     const directory = try std.Io.Dir.cwd().openDir(git.io, std.fs.path.dirname(absolute) orelse ".", .{});
     defer directory.close(git.io);
-    var atomic = try directory.createFileAtomic(git.io, std.fs.path.basename(absolute), .{ .replace = before.bytes != null, .permissions = mode });
-    defer atomic.deinit(git.io);
-    try atomic.file.writeStreamingAll(git.io, bytes);
-    if (exact_mode) try atomic.file.setPermissions(git.io, mode);
-    try atomic.file.sync(git.io);
-    const actual_mode = (try atomic.file.stat(git.io)).permissions;
-    try unchanged(git, before);
-    if (before.bytes != null) try atomic.replace(git.io) else try atomic.link(git.io);
-    return actual_mode;
+    return atomic_file.write(git.io, git.arena, directory, std.fs.path.basename(absolute), before.original(), bytes, mode, exact_mode);
+}
+
+fn remove(git: Git, before: Snapshot) !void {
+    const original = before.original() orelse return error.SourceChanged;
+    try checkParents(git, before.path);
+    const absolute = try git.path(before.path);
+    const directory = try std.Io.Dir.cwd().openDir(git.io, std.fs.path.dirname(absolute) orelse ".", .{});
+    defer directory.close(git.io);
+    try original.remove(git.io, git.arena, directory, std.fs.path.basename(absolute));
 }
 
 fn apply(git: Git, oid_len: usize, index_path: []const u8, index_before: []const u8, snapshots: []const Snapshot, replacements: []const Replacement) !void {
@@ -457,7 +472,7 @@ fn apply(git: Git, oid_len: usize, index_path: []const u8, index_before: []const
             if (change.before.bytes) |bytes| {
                 _ = replace(git, now, bytes, change.before.stat.?.permissions, true) catch {};
             } else {
-                cwd.deleteFile(git.io, git.path(change.before.path) catch continue) catch {};
+                remove(git, now) catch {};
             }
         }
     }
@@ -476,8 +491,7 @@ fn apply(git: Git, oid_len: usize, index_path: []const u8, index_before: []const
             if (std.mem.eql(u8, replacement.path, saved.path)) break true;
         } else false;
         if (retained) continue;
-        try unchanged(git, saved);
-        try cwd.deleteFile(git.io, try git.path(saved.path));
+        try remove(git, saved);
         applied.appendAssumeCapacity(.{ .before = saved, .after_bytes = null, .after_mode = .default_file });
     }
     // Newly inserted index-info entries have no stat data. Refresh the prepared
@@ -488,17 +502,8 @@ fn apply(git: Git, oid_len: usize, index_path: []const u8, index_before: []const
         if (!sameContent(try snapshot(git, change.before.path), change.after_bytes, change.after_mode)) return error.SourceChanged;
     }
     const index_after = try cwd.readFileAlloc(git.io, alternate_index, git.arena, .limited(256 * 1024 * 1024));
-    try checkIndexBytes(git, index_path, index_before);
-    // Preserve the existing index permissions; publish only after all worktree operations succeed.
-    const index_stat = try cwd.statFile(git.io, index_path, .{ .follow_symlinks = false });
-    if (index_stat.kind != .file) return error.UnsupportedFileMode;
-    const directory = try cwd.openDir(git.io, std.fs.path.dirname(index_path) orelse ".", .{});
-    defer directory.close(git.io);
-    var atomic = try directory.createFileAtomic(git.io, std.fs.path.basename(index_path), .{ .replace = true, .permissions = index_stat.permissions });
-    defer atomic.deinit(git.io);
-    try atomic.file.writeStreamingAll(git.io, index_after);
-    try atomic.file.sync(git.io);
-    try atomic.replace(git.io);
+    // Publish the index only after every worktree change has been verified.
+    try atomic_file.replace(git.io, git.arena, index_path, index_before, index_after);
 }
 
 fn sameContent(saved: Snapshot, bytes: ?[]const u8, mode: std.Io.File.Permissions) bool {

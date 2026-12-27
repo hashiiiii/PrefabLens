@@ -7,21 +7,45 @@ const source = @import("source.zig");
 const testing = std.testing;
 
 pub const Index = struct {
-    documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document),
+    documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document) = .empty,
+    // A local link stores no class ID. Two documents with the same file ID
+    // can be offered for conflict resolution but cannot prove a link's type.
+    targets: std.AutoHashMapUnmanaged(i64, ?*const model.Document) = .empty,
 
     pub fn init(arena: std.mem.Allocator, parsed: source.ParsedFile) merge_model.Error!Index {
-        try rejectDuplicateDocuments(arena, parsed.documents);
-        var documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document) = .empty;
-        for (parsed.documents) |*parsed_document| {
-            try documents.put(arena, documentId(parsed_document.*), parsed_document);
+        var result: Index = .{};
+        for (parsed.documents) |*doc| {
+            const entry = try result.documents.getOrPut(arena, documentId(doc.*));
+            if (entry.found_existing) return error.MalformedInput;
+            entry.value_ptr.* = doc;
+            const target = try result.targets.getOrPut(arena, doc.file_id);
+            target.value_ptr.* = if (target.found_existing) null else doc;
         }
-        return .{ .documents = documents };
+        return result;
     }
 
     pub fn document(self: *const Index, id: merge_model.DocumentId) ?*const model.Document {
         return self.documents.get(id);
     }
+
+    pub fn hasReplacements(self: *const Index, other: *const Index) bool {
+        var entries = self.targets.iterator();
+        while (entries.next()) |entry| {
+            const target = other.targets.get(entry.key_ptr.*) orelse continue;
+            if (!sameTargetType(entry.value_ptr.* orelse return true, target orelse return true)) return true;
+        }
+        return false;
+    }
 };
+
+pub fn sameTargetType(a: *const model.Document, b: *const model.Document) bool {
+    if (a.class_id != b.class_id or !std.mem.eql(u8, a.type_name, b.type_name)) return false;
+    if (a.class_id != 114) return true;
+    const left = a.body.get("m_Script");
+    const right = b.body.get("m_Script");
+    if (left == null or right == null) return left == right;
+    return model.Node.eql(left.?, right.?);
+}
 
 pub fn documentId(document: model.Document) merge_model.DocumentId {
     return .{ .class_id = document.class_id, .file_id = document.file_id };
@@ -52,6 +76,31 @@ pub fn standaloneScript(document: model.Document) bool {
     if (document.class_id != 114) return false;
     const owner = model.Node.asRef(document.body.get("m_GameObject")) orelse return false;
     return owner.guid == null and owner.file_id == 0;
+}
+
+pub fn managedId(node: *const model.Node) ?i64 {
+    const value = model.Node.asScalar(node.get("rid")) orelse return null;
+    return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
+pub fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
+    if (registry.* == .seq) for (registry.seq) |item| {
+        if (managedId(item) == id) return item;
+    };
+    return null;
+}
+
+// A nested field belongs to the registered instance, not its array slot.
+// A replacement class may give a field of the same name a different type.
+pub fn managedOrigin(registry: *const model.Node, item: *const model.Node) ?*const model.Node {
+    const original = registryEntry(registry, managedId(item) orelse return null) orelse return null;
+    const previous = original.get("type") orelse return null;
+    const current = item.get("type") orelse return null;
+    return if (model.Node.eql(previous, current)) original else null;
+}
+
+pub fn isManagedLink(node: *const model.Node) bool {
+    return node.* == .map and node.map.len == 1 and std.mem.eql(u8, node.map[0].key, "rid");
 }
 
 pub fn managedRefIds(document: model.Document) ?*const model.Node {

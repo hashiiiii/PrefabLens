@@ -606,7 +606,7 @@ fn tokenize(arena: std.mem.Allocator, source_bytes: []const u8, join_folded_line
         const raw_end = if (end > start and source_bytes[end - 1] == '\r') end - 1 else end;
         // Treat a leading UTF-8 BOM as metadata. Keep the original line span so
         // source patches still include the BOM and retain all original offsets.
-        const bom_len: usize = if (start == 0 and std.mem.startsWith(u8, source_bytes, "\xEF\xBB\xBF")) 3 else 0;
+        const bom_len: usize = if (start == 0 and std.mem.startsWith(u8, source_bytes, source_map.bom)) source_map.bom.len else 0;
         const raw_start = start + bom_len;
         const raw = source_bytes[raw_start..raw_end];
         var indent: usize = 0;
@@ -863,11 +863,7 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
             try parseNestedValue(p, indent, depth)
         else
             try parseValue(p, kv.value, depth);
-        if (p.track_source and kv.has_colon) {
-            const key_start = line.content.start + (@intFromPtr(kv.key.ptr) - @intFromPtr(line.text.ptr));
-            const value_start = line.content.start + (@intFromPtr(kv.value.ptr) - @intFromPtr(line.text.ptr));
-            try p.entry_spans.put(p.arena, value, .{ .whole = line.whole, .key = .{ .start = key_start, .end = key_start + kv.key.len }, .value = .{ .start = value_start, .end = value_start + kv.value.len } });
-        }
+        if (kv.has_colon) try putEntrySpan(p, value, kv, line.whole, .invalid_map_entry);
         try entries.append(p.arena, .{ .key = kv.key, .value = value });
     }
     const node = try makeNode(p.arena, .{ .map = try entries.toOwnedSlice(p.arena) });
@@ -879,7 +875,7 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
 // Value of a "key:" line with nothing after the colon: a deeper-indented nested block,
 // or a block sequence whose dashes line up at the key's own indent (a Unity convention,
 // where `m_Component:` is immediately followed by `- component: {...}` at the same column).
-// If neither, an empty map.
+// A blank value is an empty scalar. Only an explicit {} denotes an empty map.
 fn parseNestedValue(p: *Parser, key_indent: usize, depth: usize) Error!*Node {
     if (p.peek()) |next| {
         const is_dash = std.mem.startsWith(u8, next.text, "- ") or std.mem.eql(u8, next.text, "-");
@@ -887,7 +883,7 @@ fn parseNestedValue(p: *Parser, key_indent: usize, depth: usize) Error!*Node {
             return parseBlock(p, next.indent, depth + 1);
         }
     }
-    return emptyMap(p.arena);
+    return makeNode(p.arena, .{ .scalar = "" });
 }
 
 fn parseSeq(p: *Parser, indent: usize, depth: usize) Error!*Node {
@@ -980,6 +976,12 @@ fn putEntrySpan(
         try p.diagnostics.append(p.arena, diagnostic);
         return;
     };
+    if (value.* == .scalar and value_span.start == value_span.end) {
+        // Empty values still have an editable token position after the separator.
+        var position = value_span.start;
+        if (position < p.source_bytes.len and p.source_bytes[position] == ' ') position += 1;
+        try p.node_spans.put(p.arena, value, .{ .start = position, .end = position });
+    }
     try p.entry_spans.put(p.arena, value, .{
         .whole = whole orelse {
             try p.diagnostics.append(p.arena, diagnostic);
@@ -1339,7 +1341,7 @@ pub fn isUnityYaml(src: []const u8) bool {
     var head = src[0..@min(src.len, 512)];
     // Unity writes no BOM, but external tools may prepend one; parse() still
     // finds the documents, so the sniff must not disagree with it.
-    if (std.mem.startsWith(u8, head, "\xEF\xBB\xBF")) head = head[3..];
+    head = std.mem.cutPrefix(u8, head, source_map.bom) orelse head;
     var lines = std.mem.splitScalar(u8, head, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");

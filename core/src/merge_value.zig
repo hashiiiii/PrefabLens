@@ -32,6 +32,8 @@ pub const ReviewGroup = struct {
     automatic: bool = false,
 };
 const Field = struct { key: []const u8, value: *const Value };
+const Pair = struct { key: *const model.Node, value: *const Value };
+const Mapping = struct { fields: []const Field, parallel: ?[]const Pair = null };
 const Piece = struct {
     value: *const Value,
     spread: bool,
@@ -45,7 +47,7 @@ const ReviewValue = struct { conflict_id: usize, inner: *const Value };
 const Value = union(enum) {
     accepted: ?*const model.Node,
     conflict: usize,
-    map: []const Field,
+    map: Mapping,
     sequence: []const Piece,
     review: ReviewValue,
 };
@@ -190,17 +192,8 @@ fn planDictionary(arena: A, list: *std.ArrayList(Conflict), n: Nodes) Error!?*co
                 return try conflict(arena, list, n, .context_required, anySequence(n));
             const theirs_entries = (try dictionary.entries(arena, n.theirs, shape)) orelse
                 return try conflict(arena, list, n, .context_required, anySequence(n));
-            if (dictionary.sharedOrderChanged(ours_entries, base_entries) and
-                dictionary.sharedOrderChanged(theirs_entries, base_entries) and
-                sharedKeyOrderDiffers(ours_entries, theirs_entries))
-            {
+            const keys = try dictionary.mergeOrder(arena, base_entries, ours_entries, theirs_entries) orelse
                 return try conflict(arena, list, n, .insertion_order, shape != .parallel);
-            }
-            const use_theirs_order = dictionary.sharedOrderChanged(theirs_entries, base_entries) and
-                !dictionary.sharedOrderChanged(ours_entries, base_entries);
-            const primary = if (use_theirs_order) theirs_entries else ours_entries;
-            const secondary = if (use_theirs_order) ours_entries else theirs_entries;
-            const keys = try mergeKeyOrder(arena, primary, secondary);
             return switch (shape) {
                 .pair_key_value, .pair_first_second => try planPairEntries(
                     arena,
@@ -223,60 +216,6 @@ fn planDictionary(arena: A, list: *std.ArrayList(Conflict), n: Nodes) Error!?*co
             };
         },
     }
-}
-
-fn sharedKeyOrderDiffers(ours: []const dictionary.Entry, theirs: []const dictionary.Entry) bool {
-    var ours_i: usize = 0;
-    var theirs_i: usize = 0;
-    while (true) {
-        while (ours_i < ours.len and dictionary.find(theirs, ours[ours_i].key) == null) ours_i += 1;
-        while (theirs_i < theirs.len and dictionary.find(ours, theirs[theirs_i].key) == null) theirs_i += 1;
-        if (ours_i == ours.len or theirs_i == theirs.len) return ours_i != ours.len or theirs_i != theirs.len;
-        if (!model.Node.eql(ours[ours_i].key, theirs[theirs_i].key)) return true;
-        ours_i += 1;
-        theirs_i += 1;
-    }
-}
-
-fn mergeKeyOrder(
-    arena: A,
-    primary: []const dictionary.Entry,
-    secondary: []const dictionary.Entry,
-) A.Error![]const *const model.Node {
-    var keys: std.ArrayList(*const model.Node) = .empty;
-    for (primary) |entry| try keys.append(arena, entry.key);
-    for (secondary) |entry| {
-        if (dictionary.contains(primary, entry.key)) continue;
-        var insert_at = keys.items.len;
-        if (indexOfEntry(secondary, entry.key)) |here| {
-            var previous = here;
-            while (previous > 0) {
-                previous -= 1;
-                if (indexOfKey(keys.items, secondary[previous].key)) |idx| {
-                    insert_at = idx + 1;
-                    while (insert_at < keys.items.len and dictionary.find(secondary, keys.items[insert_at]) == null)
-                        insert_at += 1;
-                    break;
-                }
-            }
-        }
-        try keys.insert(arena, insert_at, entry.key);
-    }
-    return keys.items;
-}
-
-fn indexOfEntry(list: []const dictionary.Entry, key: *const model.Node) ?usize {
-    for (list, 0..) |entry, i| {
-        if (model.Node.eql(entry.key, key)) return i;
-    }
-    return null;
-}
-
-fn indexOfKey(list: []const *const model.Node, key: *const model.Node) ?usize {
-    for (list, 0..) |item, i| {
-        if (model.Node.eql(item, key)) return i;
-    }
-    return null;
 }
 
 fn planPairEntries(
@@ -331,8 +270,7 @@ fn planParallelEntries(
     ours_entries: []const dictionary.Entry,
     theirs_entries: []const dictionary.Entry,
 ) Error!*const Value {
-    var key_nodes: std.ArrayList(*model.Node) = .empty;
-    var value_pieces: std.ArrayList(Piece) = .empty;
+    var pairs: std.ArrayList(Pair) = .empty;
     for (keys) |key| {
         const first_conflict = list.items.len;
         const base_entry = dictionary.find(base_entries, key);
@@ -346,18 +284,13 @@ fn planParallelEntries(
             if (theirs_entry) |e| e.value else null,
         );
         if (planned) |value| {
-            try key_nodes.append(arena, @constCast(if (ours_entry) |e| e.key else if (theirs_entry) |e| e.key else key));
-            try value_pieces.append(arena, .{ .spread = false, .value = value });
+            try pairs.append(arena, .{ .key = key, .value = value });
         }
         try prefixConflicts(arena, list, first_conflict, try dictionaryKeyPath(arena, key));
     }
     // A wrapper can carry metadata added on either side, not just fields present in Ours.
     var fields = try planMapFields(arena, list, n, true);
-    const key_seq = try alloc(arena, .{ .accepted = try node(arena, .{ .seq = try key_nodes.toOwnedSlice(arena) }) });
-    const value_seq = try alloc(arena, .{ .sequence = try value_pieces.toOwnedSlice(arena) });
-    try fields.append(arena, .{ .key = "m_Keys", .value = key_seq });
-    try fields.append(arena, .{ .key = "m_Values", .value = value_seq });
-    return alloc(arena, .{ .map = try fields.toOwnedSlice(arena) });
+    return alloc(arena, .{ .map = .{ .fields = try fields.toOwnedSlice(arena), .parallel = try pairs.toOwnedSlice(arena) } });
 }
 
 fn planDictionaryEntry(
@@ -479,12 +412,12 @@ fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, scope: Scope) E
     if (eql(n.ours, n.theirs) or eql(n.base, n.theirs)) return alloc(arena, .{ .accepted = n.ours });
     if (eql(n.base, n.ours)) return alloc(arena, .{ .accepted = n.theirs });
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .map and n.ours.?.* == .map and n.theirs.?.* == .map) {
-        // An identified item can expose its fields, but its axes can still be
-        // one quaternion. Nested values follow the ordinary field policy.
-        const record = scope == .item and !field_policy.isAxisValue(n.base.?);
+        // An item anchor proves identity, not that the members of a quaternion
+        // or a persistent call can be chosen independently.
+        const record = scope == .item and !field_policy.isAxisValue(n.base.?) and !field_policy.isListener(n.base.?);
         if (!record and !n.isContainer()) return conflict(arena, list, n, .edit_edit, false);
         var fields = try planMapFields(arena, list, n, false);
-        return alloc(arena, .{ .map = try fields.toOwnedSlice(arena) });
+        return alloc(arena, .{ .map = .{ .fields = try fields.toOwnedSlice(arena) } });
     }
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .seq and n.ours.?.* == .seq and n.theirs.?.* == .seq) {
         const input: ordered.Input = .{ .base = n.base.?.seq, .ours = n.ours.?.seq, .theirs = n.theirs.?.seq };
@@ -550,15 +483,15 @@ fn wrapReviewValue(
     return switch (value.*) {
         .accepted, .conflict => value,
         .review => value,
-        .map => |fields| blk: {
+        .map => |mapping| blk: {
             var result: std.ArrayList(Field) = .empty;
-            for (fields) |field| {
+            for (mapping.fields) |field| {
                 try result.append(arena, .{
                     .key = field.key,
                     .value = try wrapReviewValue(arena, conflicts, groups, field.value, source_nodes),
                 });
             }
-            break :blk alloc(arena, .{ .map = try result.toOwnedSlice(arena) });
+            break :blk alloc(arena, .{ .map = .{ .fields = try result.toOwnedSlice(arena), .parallel = mapping.parallel } });
         },
         .sequence => |pieces| blk: {
             var result: std.ArrayList(Piece) = .empty;
@@ -642,11 +575,20 @@ fn collectRequired(
             return 1;
         },
         .review => |group| collectRequired(arena, group.inner, conflicts, path, result, child_conflicts),
-        .map => |fields| blk: {
+        .map => |mapping| blk: {
             var count: usize = 0;
-            for (fields) |field| {
+            for (mapping.fields) |field| {
                 try path.append(arena, .{ .key = field.key });
                 count += try collectRequired(arena, field.value, conflicts, path, result, child_conflicts);
+                _ = path.pop();
+            }
+            if (mapping.parallel) |pairs| {
+                try path.append(arena, .{ .key = "m_Values" });
+                for (pairs, 0..) |pair, index| {
+                    try path.append(arena, .{ .index = index });
+                    count += try collectRequired(arena, pair.value, conflicts, path, result, child_conflicts);
+                    _ = path.pop();
+                }
                 _ = path.pop();
             }
             break :blk count;
@@ -698,6 +640,18 @@ fn refsNode(arena: A, input: ordered.Input, refs: []const ordered.ItemRef) A.Err
 pub fn materialize(arena: A, plan: Plan, choices: []const Choice) Error!?*const model.Node {
     if (choices.len != plan.conflicts.len) return error.InvalidResolution;
     const result = try materializeValue(arena, plan.root, plan.conflicts, choices);
+    if (result) |selected| {
+        // A custom item may be valid YAML but duplicate a key in an untouched
+        // sibling. Validate the materialized dictionary, not just the edit.
+        if (plan.input.schema == null or plan.input.schema.?.kind == .dictionary) {
+            const input = plan.input.nodes;
+            switch (dictionary.detect(input.base, input.ours, input.theirs)) {
+                .none => {},
+                .shape => |shape| if (!dictionary.validResult(selected, shape)) return error.InvalidResolution,
+                .malformed => if (dictionary.detect(null, selected, null) == .malformed) return error.InvalidResolution,
+            }
+        }
+    }
     if (plan.packed_layout) |layout| {
         const sequence = result orelse return null;
         if (sequence.* != .seq) return error.InvalidResolution;
@@ -775,15 +729,24 @@ fn materializeValue(arena: A, value: *const Value, conflicts: []const Conflict, 
                 .theirs => conflicts[group.conflict_id].nodes.theirs,
             },
         },
-        .map => |fields| blk: {
+        .map => |mapping| blk: {
             var entries: std.ArrayList(model.Entry) = .empty;
-            for (fields) |f| {
+            for (mapping.fields) |f| {
                 if (try materializeValue(arena, f.value, conflicts, choices)) |v| try entries.append(arena, .{ .key = f.key, .value = @constCast(v) });
             }
-            const result = try node(arena, .{ .map = try entries.toOwnedSlice(arena) });
-            // Removing only a value in a delete/edit conflict would shift every following key.
-            if (dictionary.hasParallelFields(result) and dictionary.detect(null, result, null) == .malformed) return error.InvalidResolution;
-            break :blk result;
+            if (mapping.parallel) |pairs| {
+                // A deletion removes a logical entry, never just its value.
+                var keys: std.ArrayList(*model.Node) = .empty;
+                var values: std.ArrayList(*model.Node) = .empty;
+                for (pairs) |pair| {
+                    const selected = try materializeValue(arena, pair.value, conflicts, choices) orelse continue;
+                    try keys.append(arena, @constCast(pair.key));
+                    try values.append(arena, @constCast(selected));
+                }
+                try entries.append(arena, .{ .key = "m_Keys", .value = @constCast(try node(arena, .{ .seq = try keys.toOwnedSlice(arena) })) });
+                try entries.append(arena, .{ .key = "m_Values", .value = @constCast(try node(arena, .{ .seq = try values.toOwnedSlice(arena) })) });
+            }
+            break :blk try node(arena, .{ .map = try entries.toOwnedSlice(arena) });
         },
         .sequence => |pieces| blk: {
             var items: std.ArrayList(*model.Node) = .empty;
@@ -810,8 +773,11 @@ fn reviewShapeMatches(nodes: Nodes, selected: *const model.Node) bool {
 }
 pub fn combined(arena: A, c: Conflict, order: Order) Error!*const model.Node {
     if (c.reason != .insertion_order) return error.InvalidResolution;
-    const first = if (order == .ours_first) c.nodes.ours.? else c.nodes.theirs.?;
-    const second = if (order == .ours_first) c.nodes.theirs.? else c.nodes.ours.?;
+    const ours = c.nodes.ours orelse return error.InvalidResolution;
+    const theirs = c.nodes.theirs orelse return error.InvalidResolution;
+    if (ours.* != .seq or theirs.* != .seq) return error.InvalidResolution;
+    const first = if (order == .ours_first) ours else theirs;
+    const second = if (order == .ours_first) theirs else ours;
     return node(arena, .{ .seq = try std.mem.concat(arena, *model.Node, &.{ first.seq, second.seq }) });
 }
 
@@ -827,7 +793,6 @@ fn packedToken(n: ?*const model.Node) ?[]const u8 {
     const v = n orelse return "";
     return switch (v.*) {
         .scalar => v.scalar,
-        .map => if (v.map.len == 0) "" else null,
         else => null,
     };
 }

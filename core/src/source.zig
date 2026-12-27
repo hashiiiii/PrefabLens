@@ -1,6 +1,8 @@
 const std = @import("std");
 const model = @import("model.zig");
 
+pub const bom = "\xEF\xBB\xBF";
+
 pub const Span = struct {
     start: usize,
     end: usize,
@@ -45,6 +47,22 @@ pub const ParsedFile = struct {
     pub fn nodeBytes(self: ParsedFile, node: *const model.Node) ?[]const u8 {
         const span = self.node_spans.get(node) orelse return null;
         return span.bytes(self.bytes);
+    }
+
+    pub fn entryComment(self: ParsedFile, value: ?*const model.Node) []const u8 {
+        const entry = self.entry_spans.get(value orelse return "") orelse return "";
+        // Only the suffix lies outside the parsed value. A quoted hash is data.
+        const suffix = std.mem.trim(u8, self.bytes[entry.value.end..entry.whole.end], " \t\r\n");
+        return if (std.mem.startsWith(u8, suffix, "#")) suffix else "";
+    }
+
+    pub fn tokenReplacement(self: ParsedFile, arena: std.mem.Allocator, span: Span, input: []const u8) std.mem.Allocator.Error![]const u8 {
+        if (span.start != span.end or input.len == 0) return input;
+        // With no old token, the key or a trailing comment may lack a separator.
+        const prefix = span.start > 0 and self.bytes[span.start - 1] == ':';
+        const suffix = span.end < self.bytes.len and self.bytes[span.end] == '#';
+        if (!prefix and !suffix) return input;
+        return std.mem.concat(arena, u8, &.{ if (prefix) " " else "", input, if (suffix) " " else "" });
     }
 
     pub fn completeEntrySpan(self: ParsedFile, node: *const model.Node) ?Span {

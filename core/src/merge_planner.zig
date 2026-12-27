@@ -265,13 +265,6 @@ fn sameFieldSource(arena: std.mem.Allocator, base: model.Document, ours: model.D
     return ours.class_id != 1001 or equalOptional(ours.body.get("m_SourcePrefab"), theirs.body.get("m_SourcePrefab"));
 }
 
-fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
-    if (registry.* == .seq) for (registry.seq) |item| {
-        if (merge_identity.managedId(item) == id) return item;
-    };
-    return null;
-}
-
 // A branch can add a link without touching the registry. That link must not
 // silently refer to a different type just because the new object reused its ID.
 fn retargetsLink(arena: std.mem.Allocator, before: ?*const model.Node, edited: *const model.Node, original: ?*const model.Node, replacement: ?*const model.Node) std.mem.Allocator.Error!bool {
@@ -279,8 +272,8 @@ fn retargetsLink(arena: std.mem.Allocator, before: ?*const model.Node, edited: *
     if (merge_identity.isManagedLink(edited)) {
         const id = merge_identity.managedId(edited) orelse return false;
         if (id == -2 or id == -1) return false;
-        const old = registryEntry(original.?, id) orelse return false;
-        const new = registryEntry(replacement.?, id) orelse return false;
+        const old = merge_identity.registryEntry(original.?, id) orelse return false;
+        const new = merge_identity.registryEntry(replacement.?, id) orelse return false;
         return !equalOptional(old.get("type"), new.get("type"));
     }
     const children = try dictionary.referenceChildren(arena, edited, .{ before, null });

@@ -123,7 +123,9 @@ const Index = struct {
             var origins: Origins = @splat(null);
             if (self.reference_inputs) |inputs| {
                 for (inputs, &origins) |*input, *origin| {
-                    if (input.document(merge_identity.documentId(document))) |host| origin.* = host.body;
+                    const host = input.document(merge_identity.documentId(document)) orelse continue;
+                    // A new script can narrow the type of a field without changing its name or file ID.
+                    if (merge_identity.sameTargetType(host, &document)) origin.* = host.body;
                 }
             }
             try self.requireNodeReferences(document.class_id, document.body, "", if (registry != null) &ids else null, origins);
@@ -264,8 +266,9 @@ const Index = struct {
                 }
             },
             .seq => |items| {
+                const registry = managed != null and std.mem.eql(u8, path, "references.RefIds");
                 const kind = if (self.reference_inputs != null) merge_identity.sequenceKind(class_id, path) else null;
-                if (self.reference_inputs != null and kind == null and
+                if (self.reference_inputs != null and kind == null and !registry and
                     try self.requireDictionaryReferences(class_id, node, path, managed, origins)) return;
                 const aligned = if (kind) |k| try Binding.matchOrigins(self.arena, k, items, origins) else null;
                 for (items, 0..) |item, index| {
@@ -276,7 +279,11 @@ const Index = struct {
                     } else {
                         for (origins, &children) |origin, *element| {
                             const source = origin orelse continue;
-                            if (source.* == .seq and index < source.seq.len) element.* = source.seq[index];
+                            if (registry) {
+                                element.* = merge_identity.managedOrigin(source, item);
+                            } else if (source.* == .seq and index < source.seq.len) {
+                                element.* = source.seq[index];
+                            }
                         }
                     }
                     try self.requireNodeReferences(class_id, item, child, managed, children);

@@ -1831,6 +1831,25 @@ test "a local link cannot acquire a different script at the same file ID" {
     try testing.expectEqualStrings(replacement ++ renamed, try finish(arena, &safe.plan));
 }
 
+test "a local link requires compatible scripts at both ends" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const receiver = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const other = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const broad = "cccccccccccccccccccccccccccccccc, type: 3}\n";
+    const narrow = "dddddddddddddddddddddddddddddddd, type: 3}\n";
+    const link = "  choice: {fileID: 1}\n";
+    // The new host accepts only Receiver, while the old one accepted any Component.
+    const base = receiver ++ broad ++ link;
+    try testing.expectError(error.InvalidMerge, build(arena, base, other ++ broad ++ link, receiver ++ narrow ++ link));
+    const cleared = narrow ++ "  choice: {fileID: 0}\n";
+    const independent = try build(arena, base, receiver ++ cleared, other ++ broad ++ link);
+    try testing.expectEqualStrings(other ++ cleared, try finish(arena, &independent.plan));
+}
+
 test "saving a script choice rechecks the property that refers to it" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();
@@ -1890,6 +1909,28 @@ test "reordering a component does not bind a typed field to its replacement scri
     // The GameObject still owns the same component, just in a different slot.
     const result = try build(arena, root ++ first ++ second ++ original, root ++ second ++ first ++ original, root ++ first ++ second ++ replacement);
     try testing.expectEqualStrings(root ++ second ++ first ++ replacement, try finishForPath(arena, &result.plan, "Owner.prefab"));
+}
+
+test "a local reference inside a managed object follows its ID and type" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  a: {rid: 0}\n  b: {rid: 1}\n  references:\n    version: 2\n    RefIds:\n";
+    const original = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const replacement = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const a = "    - rid: 0\n      type: {class: Entry, ns: N, asm: Game}\n";
+    const b = "    - rid: 1\n      type: {class: Entry, ns: N, asm: Game}\n";
+    const changed = "    - rid: 0\n      type: {class: Other, ns: N, asm: Game}\n";
+    const linked = "      data: {receiver: {fileID: 1}}\n";
+    const empty = "      data: {receiver: {fileID: 0}}\n";
+    const entries = a ++ linked ++ b ++ empty;
+    // Slot zero can belong to a different object or a new class with a different receiver field.
+    try testing.expectError(error.InvalidMerge, build(arena, original ++ entries, replacement ++ entries, original ++ b ++ linked ++ a ++ empty));
+    try testing.expectError(error.InvalidMerge, build(arena, original ++ entries, original ++ changed ++ linked ++ b ++ empty, replacement ++ entries));
+    const reordered = b ++ empty ++ a ++ linked;
+    const safe = try build(arena, original ++ entries, original ++ reordered, replacement ++ entries);
+    try testing.expectEqualStrings(replacement ++ reordered, try finish(arena, &safe.plan));
 }
 
 test "a reference belongs to its dictionary key even when the value stays in the same slot" {

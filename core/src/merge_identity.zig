@@ -83,6 +83,22 @@ pub fn managedId(node: *const model.Node) ?i64 {
     return std.fmt.parseInt(i64, value, 10) catch null;
 }
 
+pub fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
+    if (registry.* == .seq) for (registry.seq) |item| {
+        if (managedId(item) == id) return item;
+    };
+    return null;
+}
+
+// A nested field belongs to the registered instance, not its array slot.
+// A replacement class may give a field of the same name a different type.
+pub fn managedOrigin(registry: *const model.Node, item: *const model.Node) ?*const model.Node {
+    const original = registryEntry(registry, managedId(item) orelse return null) orelse return null;
+    const previous = original.get("type") orelse return null;
+    const current = item.get("type") orelse return null;
+    return if (model.Node.eql(previous, current)) original else null;
+}
+
 pub fn isManagedLink(node: *const model.Node) bool {
     return node.* == .map and node.map.len == 1 and std.mem.eql(u8, node.map[0].key, "rid");
 }

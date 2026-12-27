@@ -1874,6 +1874,40 @@ test "reordering a component does not bind a typed field to its replacement scri
     try testing.expectEqualStrings(root ++ second ++ first ++ replacement, try finishForPath(arena, &result.plan, "Owner.prefab"));
 }
 
+test "a reference belongs to its dictionary key even when the value stays in the same slot" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  items:\n";
+    const original = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const replacement = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const entries = "    m_Keys: [a, b]\n    m_Values: [{fileID: 1}, {fileID: 0}]\n";
+    const moved = "    m_Keys: [b, a]\n    m_Values: [{fileID: 1}, {fileID: 0}]\n";
+    const reordered = "    m_Keys: [b, a]\n    m_Values: [{fileID: 0}, {fileID: 1}]\n";
+    // Moving the link to b binds it to a script that b never referenced.
+    try testing.expectError(error.InvalidMerge, build(arena, original ++ entries, replacement ++ entries, original ++ moved));
+    const safe = try build(arena, original ++ entries, original ++ reordered, replacement ++ entries);
+    try testing.expectEqualStrings(replacement ++ reordered, try finish(arena, &safe.plan));
+}
+
+test "dictionary pairs cannot borrow a different key's reference to a replacement script" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  items: ";
+    const original = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const replacement = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const entries = "[{key: a, value: {fileID: 1}}, {key: b, value: {fileID: 0}}]\n";
+    const moved = "[{key: b, value: {fileID: 1}}, {key: a, value: {fileID: 0}}]\n";
+    const reordered = "[{key: b, value: {fileID: 0}}, {key: a, value: {fileID: 1}}]\n";
+    // Pair sequences have no separate key array, but the binding rule is the same.
+    try testing.expectError(error.InvalidMerge, build(arena, original ++ entries, original ++ moved, replacement ++ entries));
+    const safe = try build(arena, original ++ entries, replacement ++ entries, original ++ reordered);
+    try testing.expectEqualStrings(replacement ++ reordered, try finish(arena, &safe.plan));
+}
+
 test "a new local reference cannot follow a file ID to a different component class" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();

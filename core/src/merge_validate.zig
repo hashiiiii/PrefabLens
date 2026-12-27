@@ -1,5 +1,6 @@
 const std = @import("std");
 const fields = @import("merge_fields.zig");
+const dictionary = @import("merge_dictionary.zig");
 const Range = fields.Range;
 const merge = @import("merge.zig");
 const merge_identity = @import("merge_identity.zig");
@@ -197,6 +198,46 @@ const Index = struct {
         }
     };
 
+    // The planner binds dictionary values by key. Looking up a link by its
+    // output slot would let a different key vouch for a replacement script.
+    fn requireDictionaryReferences(
+        self: *const Index,
+        class_id: u32,
+        node: *const model.Node,
+        path: []const u8,
+        managed: ?*const IdSet,
+        origins: Origins,
+    ) merge_model.Error!bool {
+        const shape = switch (dictionary.detect(null, null, node)) {
+            .shape => |shape| shape,
+            else => return false,
+        };
+        const entries = try dictionary.entries(self.arena, node, shape) orelse return error.InvalidMerge;
+        var sources: [2][]const dictionary.Entry = @splat(&.{});
+        for (origins, &sources) |origin, *source| {
+            const input = origin orelse continue;
+            if (!dictionary.validResult(input, shape)) continue;
+            source.* = try dictionary.entries(self.arena, input, shape) orelse continue;
+        }
+        for (entries, 0..) |entry, i| {
+            var keys: Origins = @splat(null);
+            var items: Origins = @splat(null);
+            for (sources, &keys, &items) |source, *key, *item| {
+                const matching = dictionary.find(source, entry.key) orelse continue;
+                key.* = matching.key;
+                item.* = matching.item;
+            }
+            // A pair's item already contains its key. Parallel arrays store it separately.
+            if (shape == .parallel) {
+                const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}.m_Keys[{d}]", .{ path, i });
+                try self.requireNodeReferences(class_id, entry.key, child, managed, keys);
+            }
+            const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}[{d}]", .{ path, if (shape == .parallel) ".m_Values" else "", i });
+            try self.requireNodeReferences(class_id, entry.item, child, managed, items);
+        }
+        return true;
+    }
+
     fn requireNodeReferences(
         self: *const Index,
         class_id: u32,
@@ -236,13 +277,18 @@ const Index = struct {
                         if (!model.Node.eql(node, parent.* orelse continue)) parent.* = null;
                     }
                 }
+                const parallel = self.reference_inputs != null and dictionary.hasParallelFields(node) and
+                    try self.requireDictionaryReferences(class_id, node, path, managed, parents);
                 for (entries) |entry| {
+                    if (parallel and (std.mem.eql(u8, entry.key, "m_Keys") or std.mem.eql(u8, entry.key, "m_Values"))) continue;
                     const child = if (self.diagnostic == null and self.reference_inputs == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
                     try self.requireNodeReferences(class_id, entry.value, child, managed, .{ model.Node.get(parents[0], entry.key), model.Node.get(parents[1], entry.key) });
                 }
             },
             .seq => |items| {
                 const kind = if (self.reference_inputs != null) merge_identity.sequenceKind(class_id, path) else null;
+                if (self.reference_inputs != null and kind == null and
+                    try self.requireDictionaryReferences(class_id, node, path, managed, origins)) return;
                 const aligned = if (kind) |k| try Binding.matchOrigins(self.arena, k, items, origins) else null;
                 for (items, 0..) |item, index| {
                     const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index });

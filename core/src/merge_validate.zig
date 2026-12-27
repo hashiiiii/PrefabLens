@@ -1,5 +1,5 @@
 const std = @import("std");
-const Camera = @import("merge_fields.zig").Camera;
+const Range = @import("merge_fields.zig").Range;
 const merge = @import("merge.zig");
 const merge_identity = @import("merge_identity.zig");
 const merge_model = @import("merge_model.zig");
@@ -387,10 +387,12 @@ pub fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").Parse
     index.diagnostic = diagnostic;
     try index.requireUniqueFileIds();
     for (parsed.documents) |doc| {
-        if (doc.class_id != 20) continue;
-        if (!Camera.valid(doc.body.get(Camera.near), doc.body.get(Camera.far), doc.body.get(Camera.projection))) {
-            index.subject(doc.file_id, Camera.near);
-            return index.invalid("Unity would change the camera clip planes on import.");
+        const range = Range.forClass(doc.class_id) orelse continue;
+        var values: [3]?*const model.Node = @splat(null);
+        for (range.keys(), &values) |key, *value| value.* = doc.body.get(key orelse continue);
+        if (!range.valid(values)) {
+            index.subject(doc.file_id, range.low);
+            return index.invalid("Unity would change this range on import.");
         }
     }
     try index.requireComponentOwnership();

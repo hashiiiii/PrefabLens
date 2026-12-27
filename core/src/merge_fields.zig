@@ -67,12 +67,16 @@ pub fn localRotation(path: []const u8) bool {
 // The full parent path distinguishes fields and array indices on one target.
 pub const Group = union(enum) {
     rotation,
-    clipping,
+    range: *const Range,
     axes: []const u8,
 
     pub fn override(path: []const u8) ?Group {
         if (localRotation(path)) return .rotation;
-        if (Camera.contains(path)) return .clipping;
+        // An override has no local class ID and can omit either inherited endpoint.
+        for (&Range.ranges) |*range| {
+            if (eql(u8, path, range.low) or eql(u8, path, range.high) or
+                (range.rule == .camera and eql(u8, path, Range.projection))) return .{ .range = range };
+        }
         const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return null;
         const parent = path[0..dot];
         if (!axis(path[dot + 1 ..]) or independentAxes(parent)) return null;
@@ -81,27 +85,64 @@ pub const Group = union(enum) {
     }
 };
 
-pub const Camera = struct {
-    pub const near = "near clip plane";
-    pub const far = "far clip plane";
-    pub const projection = "orthographic";
+// Unity imports these pairs together even though YAML and prefab overrides
+// expose separate properties. Keep the import rules shared by planning and saving.
+pub const Range = struct {
+    class_id: u32,
+    label: []const u8,
+    low: []const u8,
+    high: []const u8,
+    rule: enum { camera, audio, spot, twist, ordered },
 
-    pub fn contains(path: []const u8) bool {
-        return eql(u8, path, near) or eql(u8, path, far) or eql(u8, path, projection);
+    const projection = "orthographic";
+    const ranges = [_]Range{
+        .{ .class_id = 20, .label = "Camera clip planes", .low = "near clip plane", .high = "far clip plane", .rule = .camera },
+        .{ .class_id = 82, .label = "Audio distances", .low = "MinDistance", .high = "MaxDistance", .rule = .audio },
+        .{ .class_id = 167, .label = "Reverb distances", .low = "m_MinDistance", .high = "m_MaxDistance", .rule = .ordered },
+        .{ .class_id = 108, .label = "Spot angles", .low = "m_InnerSpotAngle", .high = "m_SpotAngle", .rule = .spot },
+        .{ .class_id = 144, .label = "Twist limits", .low = "m_LowTwistLimit.limit", .high = "m_HighTwistLimit.limit", .rule = .twist },
+        .{ .class_id = 153, .label = "Angular X limits", .low = "m_LowAngularXLimit.limit", .high = "m_HighAngularXLimit.limit", .rule = .twist },
+        .{ .class_id = 59, .label = "Hinge limits", .low = "m_Limits.min", .high = "m_Limits.max", .rule = .ordered },
+        .{ .class_id = 234, .label = "Slider limits", .low = "m_TranslationLimits.m_LowerTranslation", .high = "m_TranslationLimits.m_UpperTranslation", .rule = .ordered },
+    };
+
+    pub fn forClass(class_id: u32) ?*const Range {
+        for (&ranges) |*range| if (range.class_id == class_id) return range;
+        return null;
     }
 
-    fn distance(node: ?*const Node) ?f32 {
-        const number = std.fmt.parseFloat(f32, Node.asScalar(node) orelse return null) catch return null;
-        return if (std.math.isFinite(number)) number else null;
+    pub fn keys(self: Range) [3]?[]const u8 {
+        return .{ root(self.low), root(self.high), if (self.rule == .camera) projection else null };
     }
 
-    // Unity clamps these values on import using single-precision arithmetic.
-    // Orthographic cameras can place the near plane behind the origin.
-    pub fn valid(near_node: ?*const Node, far_node: ?*const Node, projection_node: ?*const Node) bool {
-        if (near_node == null and far_node == null) return true;
-        const start = distance(near_node) orelse return false;
-        const end = distance(far_node) orelse return false;
-        const orthographic = eql(u8, Node.asScalar(projection_node) orelse "0", "1");
-        return (orthographic or start >= 0.01) and end > start and end >= start + 0.01;
+    pub fn contains(self: Range, key: []const u8) bool {
+        for (self.keys()) |item| if (item != null and eql(u8, item.?, key)) return true;
+        return false;
+    }
+
+    fn root(path: []const u8) []const u8 {
+        return path[0 .. std.mem.indexOfScalar(u8, path, '.') orelse path.len];
+    }
+
+    fn number(node: ?*const Node, path: []const u8) ?f32 {
+        const value = if (std.mem.indexOfScalar(u8, path, '.')) |dot| Node.get(node, path[dot + 1 ..]) else node;
+        const result = std.fmt.parseFloat(f32, Node.asScalar(value) orelse return null) catch return null;
+        return if (std.math.isFinite(result)) result else null;
+    }
+
+    pub fn valid(self: Range, values: [3]?*const Node) bool {
+        if (values[0] == null and values[1] == null) return true;
+        // Older lights did not serialize an inner cone.
+        if (self.rule == .spot and values[0] == null) return true;
+        const low = number(values[0], self.low) orelse return false;
+        const high = number(values[1], self.high) orelse return false;
+        // The minimum separation rounds to zero at some distances in Unity's f32 arithmetic.
+        return switch (self.rule) {
+            .camera => (eql(u8, Node.asScalar(values[2]) orelse "0", "1") or low >= 0.01) and high > low and high >= low + 0.01,
+            .audio => low >= 0 and high >= low + 0.000001,
+            .spot => low >= 0 and low <= high and high >= 1 and high <= 179,
+            .twist => low >= -177 and low <= high and high <= 177,
+            .ordered => low <= high,
+        };
     }
 };

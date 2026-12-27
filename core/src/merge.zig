@@ -1623,3 +1623,76 @@ test "conflicting inline comments stay with the chosen scalar in either directio
     try resolve(arena, &reverse.plan, 0, .{ .take = .theirs });
     try testing.expectEqualStrings(annotated, try finish(arena, &reverse.plan));
 }
+
+test "two components inserted at the same position follow one stable order" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n";
+    const transform = "--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
+    const light = "  - component: {fileID: 3}\n";
+    const sphere = "  - component: {fileID: 4}\n";
+    const a = header ++ light ++ transform ++ "--- !u!108 &3\nLight:\n  m_GameObject: {fileID: 1}\n";
+    const b = header ++ sphere ++ transform ++ "--- !u!135 &4\nSphereCollider:\n  m_GameObject: {fileID: 1}\n";
+    // Unity uses the membership list, not the order of YAML documents, for GetComponents.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        const built = try build(arena, header ++ transform, ours, theirs);
+        const result = try finishForPath(arena, &built.plan, "Actor.prefab");
+        try testing.expect(std.mem.startsWith(u8, result, header ++ light ++ sphere));
+    }
+}
+
+test "Unity import cannot silently raise the maximum sound distance" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!82 &1\nAudioSource:\n  MinDistance: ";
+    const base = header ++ "1\n  MaxDistance: 500\n";
+    const a = header ++ "50\n  MaxDistance: 500\n";
+    const b = header ++ "1\n  MaxDistance: 10\n";
+    // Unity 6000.5.6f1 read back 50 instead of the selected 10.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        var built = try build(arena, base, ours, theirs);
+        try testing.expectEqual(1, built.plan.unresolvedCount());
+        try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+        try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+    }
+    const safe = try build(arena, base, header ++ "2\n  MaxDistance: 500\n", b);
+    try testing.expectEqualStrings(header ++ "2\n  MaxDistance: 10\n", try finish(arena, &safe.plan));
+}
+
+test "separate joint limit maps cannot form an inverted range" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!153 &1\nConfigurableJoint:\n  m_LowAngularXLimit:\n    limit: ";
+    const high = "\n    bounciness: 0\n  m_HighAngularXLimit:\n    limit: ";
+    const base = header ++ "-50" ++ high ++ "50\n";
+    const ours = header ++ "30" ++ high ++ "50\n";
+    const theirs = header ++ "-50" ++ high ++ "-20\n";
+    // The two limit maps have different keys, but Unity clamps the lower angle to the upper one.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+}
+
+test "sparse distance overrides on one prefab target need a single choice" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const target = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: ";
+    const suffix = "\n      objectReference: {fileID: 0}\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const base = header ++ " []\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const ours = header ++ target ++ "MinDistance\n      value: 50" ++ suffix;
+    const theirs = header ++ target ++ "MaxDistance\n      value: 10" ++ suffix;
+    // Neither side overrides both values. The other endpoint comes from the source prefab.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+}

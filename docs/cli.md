@@ -221,6 +221,8 @@ PrefabLens treats a Transform or RectTransform rotation and its Euler hint as a 
 
 Camera clip planes merge independently when the combined range is valid. Otherwise, choose one side's settings. The far plane must be at least 0.01 beyond the near plane. A perspective camera also needs a near plane of at least 0.01. Orthographic cameras can use negative distances.
 
+PrefabLens also checks audio and reverb distances, spotlight angles, and limits on `CharacterJoint`, `ConfigurableJoint`, `HingeJoint`, and `SliderJoint2D` components. For example, a minimum audio distance of 50 and a maximum of 10 would make Unity raise the maximum on import. PrefabLens asks you to choose one side instead. For prefab overrides, the source may supply one endpoint, so PrefabLens groups changes to the same range on the same target.
+
 The final check rejects multiple roots in a `.prefab` (not a `.unity` scene). On each GameObject, Unity permits at most one physics body (Rigidbody, Rigidbody2D or ArticulationBody) and one CharacterController. Multiple colliders are allowed, but 2D and 3D bodies or colliders cannot be mixed on the same GameObject. If the combined structure is invalid, the merge stays unresolved.
 
 If a scene has a `SceneRoots` list, it must contain each root transform or prefab instance exactly once and no children. For `[SerializeReference]` fields, the final check rejects duplicate IDs and missing targets in each object's version 2 registry. A reference cannot use another object's registry, even if both objects are in the same file.

@@ -127,6 +127,20 @@ pub fn build(b: *std.Build) void {
     const keymap_setup_test_step = b.step("test-keymap-setup", "Run user keymap setup integration tests");
     keymap_setup_test_step.dependOn(&run_keymap_setup_tests.step);
 
+    const scan_benchmark = b.addExecutable(.{
+        .name = "project-scan-benchmark",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("e2e/project_scan_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_scan_benchmark = b.addRunArtifact(scan_benchmark);
+    run_scan_benchmark.addPassthruArgs();
+    run_scan_benchmark.has_side_effects = true;
+    const scan_benchmark_step = b.step("benchmark-project-scan", "Compare project lookup time, memory, and CLI reports");
+    scan_benchmark_step.dependOn(&run_scan_benchmark.step);
+
     const merge_benchmark = b.addExecutable(.{
         .name = "merge-strategy-benchmark",
         .root_module = b.createModule(.{

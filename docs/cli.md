@@ -469,12 +469,28 @@ The Editor consumes CLI JSON, and the extension consumes the same core contract 
 Update those consumers and the contract documentation when `prefablens.diff.v2` changes.  
 For contributor build and test instructions, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-The [project lookup benchmark](../e2e/project_scan_benchmark.py) compares two CLI builds on the same generated project. It runs separately from CI: the default dataset contains one million `.meta` files plus their assets. It measures a diff without external references, an asset hit, a package hit, and a missing reference that requires a full search.
+### Project lookup benchmark
 
-To compare the HTML lookup behavior, supply Unity's `com.unity.ugui` 2.0.0 package at preparation time. The benchmark copies its Button script and metadata into an active package cache. It times a position change with the script unchanged and a change to the button's `Interactable` property. It compares both builds' HTML without launching a browser.
+The [project lookup benchmark](../e2e/project_scan_benchmark.zig) compares two CLI builds on the same generated Unity project. It runs separately from CI. The default cases cover a diff without external references, an asset hit, a package hit, and a missing reference that requires a full search.
+
+Set `BENCH` to a directory that does not exist yet. Set `OLD` and `NEW` to the paths of the two CLI executables. The example starts with 1,000 `.meta` files. If you omit `--total`, the benchmark creates one million `.meta` files plus their assets. Check free space and available inodes first.
 
 ```sh
-python3 e2e/project_scan_benchmark.py prepare "$BENCH" --ugui-package "$UGUI"
-python3 e2e/project_scan_benchmark.py measure "$BENCH" previous "$OLD" --against candidate "$NEW" --cases button-position button-interactable
-python3 e2e/project_scan_benchmark.py compare "$BENCH" previous candidate
+zig build benchmark-project-scan -- prepare "$BENCH" --total 1000
+zig build benchmark-project-scan -- measure "$BENCH" previous "$OLD" --against candidate "$NEW"
+zig build benchmark-project-scan -- compare "$BENCH" previous candidate
+```
+
+`measure` alternates the two builds and checks each report. It reports the first run separately from the median of subsequent runs. It does not clear filesystem caches. `compare` checks that all parsed JSON reports match the first baseline report for each case and shows the timings and peak memory usage. Use new labels to repeat a measurement without overwriting earlier results.
+
+For a full search without stale metadata, prepare a new directory with `--layout all-eligible --total 500000` and pass `--cases missing-only` to `measure`.
+
+To compare HTML reports, choose a new `BENCH` and set `UGUI` to Unity's `com.unity.ugui` 2.0.0 package directory. On macOS, the package is inside the Unity 6 app at `Contents/Resources/PackageManager/BuiltInPackages/com.unity.ugui`.
+
+The benchmark copies the Button script and its metadata into the active package cache. It tests a position change and a change to the button's `Interactable` property. It checks the visible rows and compares the HTML byte for byte without launching a browser.
+
+```sh
+zig build benchmark-project-scan -- prepare "$BENCH" --total 1000 --ugui-package "$UGUI"
+zig build benchmark-project-scan -- measure "$BENCH" previous "$OLD" --against candidate "$NEW" --cases button-position button-interactable
+zig build benchmark-project-scan -- compare "$BENCH" previous candidate
 ```

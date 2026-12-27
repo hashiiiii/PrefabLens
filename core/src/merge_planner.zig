@@ -1,4 +1,5 @@
 const std = @import("std");
+const fields = @import("merge_fields.zig");
 const binding = @import("merge_binding.zig");
 const dictionary = @import("merge_dictionary.zig");
 const merge_identity = @import("merge_identity.zig");
@@ -18,11 +19,7 @@ test {
 
 const Decision = enum { ours, theirs, common, conflict };
 
-const DocumentNodes = struct {
-    base: ?*const model.Node,
-    ours: ?*const model.Node,
-    theirs: ?*const model.Node,
-};
+const DocumentNodes = fields.Nodes;
 
 const SequenceItem = struct {
     id: []const u8,
@@ -161,7 +158,7 @@ fn buildSemanticWithOptions(
         );
     }
 
-    try groupRotations(arena, &operations, &atomic_operations);
+    try groupProperties(arena, &operations, &atomic_operations);
     try collectGameObjectOperations(
         arena,
         &operations,
@@ -337,21 +334,25 @@ const PrefabAtomic = struct {
     atomic_id: merge_model.AtomicId,
 };
 
-// One rotation can span a quaternion, its inspector hint and several sparse
-// PrefabInstance overrides. No individual axis can decide the winning side.
-fn groupRotations(
+// Group by source target as well as property. Two instances of the same prefab
+// can keep different values, even if both refer to the same source fileID.
+fn groupProperties(
     arena: std.mem.Allocator,
     operations: *std.ArrayList(merge_model.Operation),
     atomics: *std.ArrayList(merge_model.AtomicOperation),
 ) merge_model.Error!void {
     var groups: std.StringArrayHashMapUnmanaged(merge_model.AtomicId) = .empty;
     for (operations.items) |operation| {
-        if (!operation.isRotation()) continue;
+        const property = operation.group orelse continue;
         const identity = operation.identity;
-        const key = if (identity.item_ref) |target|
-            try std.fmt.allocPrint(arena, "{d}:{d}:{s}", .{ identity.document.file_id, target.file_id, target.guid orelse "" })
-        else
-            try std.fmt.allocPrint(arena, "{d}", .{identity.document.file_id});
+        const target = identity.item_ref;
+        const key = try std.fmt.allocPrint(arena, "{d}:{d}:{s}:{s}:{s}", .{
+            identity.document.file_id,
+            if (target) |ref| ref.file_id else 0,
+            if (target) |ref| ref.guid orelse "" else "",
+            @tagName(property),
+            if (property == .axes) property.axes else "",
+        });
         const group = try groups.getOrPut(arena, key);
         if (!group.found_existing) {
             group.value_ptr.* = @intCast(atomics.items.len);
@@ -391,7 +392,7 @@ fn attachPrefabOverrides(
     var property_atomics: std.ArrayList(PrefabAtomic) = .empty;
     for (operations.items, 0..) |operation, operation_index| {
         if (operation.kind != .prefab_override) continue;
-        if (operation.item_path != null or operation.isRotation()) continue;
+        if (operation.item_path != null or operation.group != null) continue;
         const override_kind = operation.identity.override_kind orelse return error.InvalidMerge;
         const atomic_id = if (structuralOperationKind(override_kind)) |structural_kind| blk: {
             const object = overrideObject(operation, override_kind) orelse
@@ -1263,68 +1264,31 @@ fn collectMapFields(
     if (parent_path.len == 0 and hasParallelFields(nodes) and
         !equalParallelFields(nodes.base, nodes.ours) and !equalParallelFields(nodes.base, nodes.theirs) and
         !equalParallelFields(nodes.ours, nodes.theirs)) return error.UnsupportedStructure;
-    const base_entries = mapEntries(nodes.base);
-    const ours_entries = mapEntries(nodes.ours);
-    const theirs_entries = mapEntries(nodes.theirs);
+    const group_clipping = document_id.class_id == 20 and parent_path.len == 0 and clippingConflict(nodes);
+    for (try nodes.keys(arena)) |key| {
+        const path = if (parent_path.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
+        const group: ?fields.Group = if ((document_id.class_id == 4 or document_id.class_id == 224) and fields.localRotation(path))
+            .rotation
+        else if (group_clipping and fields.Camera.contains(path))
+            .clipping
+        else
+            null;
+        try collectField(arena, operations, atomic_operations, document_id, hierarchy_path, path, nodes.child(key), group, base_file, ours_file, theirs_file, component_owners);
+    }
+}
 
-    for (base_entries) |entry| {
-        try collectField(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            parent_path,
-            entry.key,
-            .{
-                .base = entry.value,
-                .ours = model.findValue(ours_entries, entry.key),
-                .theirs = model.findValue(theirs_entries, entry.key),
-            },
-            base_file,
-            ours_file,
-            theirs_file,
-            component_owners,
-        );
+fn clippingConflict(nodes: DocumentNodes) bool {
+    const Camera = fields.Camera;
+    var selected: [3]?*const model.Node = undefined;
+    for ([_][]const u8{ Camera.near, Camera.far, Camera.projection }, &selected) |key, *value| {
+        const n = nodes.child(key);
+        value.* = switch (decide(n.base, n.ours, n.theirs)) {
+            .conflict => return true,
+            .ours, .common => n.ours,
+            .theirs => n.theirs,
+        };
     }
-    for (ours_entries) |entry| {
-        if (model.findValue(base_entries, entry.key) != null) continue;
-        try collectField(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            parent_path,
-            entry.key,
-            .{
-                .base = null,
-                .ours = entry.value,
-                .theirs = model.findValue(theirs_entries, entry.key),
-            },
-            base_file,
-            ours_file,
-            theirs_file,
-            component_owners,
-        );
-    }
-    for (theirs_entries) |entry| {
-        if (model.findValue(base_entries, entry.key) != null or model.findValue(ours_entries, entry.key) != null) continue;
-        try collectField(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            parent_path,
-            entry.key,
-            .{ .base = null, .ours = null, .theirs = entry.value },
-            base_file,
-            ours_file,
-            theirs_file,
-            component_owners,
-        );
-    }
+    return !Camera.valid(selected[0], selected[1], selected[2]);
 }
 
 fn collectField(
@@ -1333,114 +1297,33 @@ fn collectField(
     atomic_operations: *std.ArrayList(merge_model.AtomicOperation),
     document_id: merge_model.DocumentId,
     hierarchy_path: []const u8,
-    parent_path: []const u8,
-    key: []const u8,
+    property_path: []const u8,
     nodes: DocumentNodes,
+    group: ?fields.Group,
     base_file: source.ParsedFile,
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
     component_owners: ComponentOwnerIndexes,
 ) merge_model.Error!void {
-    const property_path = if (parent_path.len == 0)
-        try arena.dupe(u8, key)
-    else
-        try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
-
     const collection_schema = binding.schema(component_owners.collection_state.?.context, document_id, property_path, .{ base_file, ours_file, theirs_file });
     // Independent array plans can assign a value edit to a different key after a reorder.
     if ((hasSequence(nodes) or hasParallelFields(nodes) or collection_schema.field != null or collection_schema.conflict) and merge_identity.sequenceKind(document_id.class_id, property_path) == null) {
-        return binding.collect(arena, component_owners.collection_state.?, operations, atomic_operations, document_id, property_path, hierarchy_path, .{ .base = nodes.base, .ours = nodes.ours, .theirs = nodes.theirs }, .{ base_file, ours_file, theirs_file });
+        return binding.collect(arena, component_owners.collection_state.?, operations, atomic_operations, document_id, property_path, hierarchy_path, nodes, .{ base_file, ours_file, theirs_file });
     }
+    const present = nodes.base != null and nodes.ours != null and nodes.theirs != null;
     if (hasMap(nodes)) {
         if (hasNonMap(nodes)) return error.UnsupportedStructure;
-        if (merge_model.isTransformRotation(document_id, property_path) or nodes.base == null or nodes.ours == null or nodes.theirs == null) {
-            return collectValueField(
-                arena,
-                operations,
-                atomic_operations,
-                document_id,
-                hierarchy_path,
-                property_path,
-                nodes,
-                base_file,
-                ours_file,
-                theirs_file,
-            );
+        if (present and group == null and (fields.independentFields(document_id.class_id, property_path) or nodes.isContainer())) {
+            return collectMapFields(arena, operations, atomic_operations, document_id, hierarchy_path, property_path, nodes, base_file, ours_file, theirs_file, component_owners);
         }
-        return collectMapFields(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            property_path,
-            nodes,
-            base_file,
-            ours_file,
-            theirs_file,
-            component_owners,
-        );
-    }
-    if (hasSequence(nodes)) {
+    } else if (hasSequence(nodes)) {
         if (hasNonSequence(nodes)) return error.UnsupportedStructure;
-        if (nodes.base == null or nodes.ours == null or nodes.theirs == null) {
-            return collectValueField(
-                arena,
-                operations,
-                atomic_operations,
-                document_id,
-                hierarchy_path,
-                property_path,
-                nodes,
-                base_file,
-                ours_file,
-                theirs_file,
-            );
+        if (present) {
+            if (equalOptional(nodes.base, nodes.ours) and equalOptional(nodes.base, nodes.theirs)) return;
+            const kind = merge_identity.sequenceKind(document_id.class_id, property_path) orelse return error.UnsupportedStructure;
+            return collectSequence(arena, operations, atomic_operations, document_id, hierarchy_path, property_path, kind, nodes, base_file, ours_file, theirs_file, component_owners);
         }
-        if (equalOptional(nodes.base, nodes.ours) and equalOptional(nodes.base, nodes.theirs)) return;
-        const sequence_kind = merge_identity.sequenceKind(document_id.class_id, property_path) orelse
-            return error.UnsupportedStructure;
-        return collectSequence(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            property_path,
-            sequence_kind,
-            nodes,
-            base_file,
-            ours_file,
-            theirs_file,
-            component_owners,
-        );
     }
-    return collectValueField(
-        arena,
-        operations,
-        atomic_operations,
-        document_id,
-        hierarchy_path,
-        property_path,
-        nodes,
-        base_file,
-        ours_file,
-        theirs_file,
-    );
-}
-
-fn collectValueField(
-    arena: std.mem.Allocator,
-    operations: *std.ArrayList(merge_model.Operation),
-    atomic_operations: *std.ArrayList(merge_model.AtomicOperation),
-    document_id: merge_model.DocumentId,
-    hierarchy_path: []const u8,
-    property_path: []const u8,
-    nodes: DocumentNodes,
-    base_file: source.ParsedFile,
-    ours_file: source.ParsedFile,
-    theirs_file: source.ParsedFile,
-) merge_model.Error!void {
     if (equalSourceValue(base_file, nodes.base, ours_file, nodes.ours) and
         equalSourceValue(base_file, nodes.base, theirs_file, nodes.theirs)) return;
 
@@ -1459,6 +1342,7 @@ fn collectValueField(
         .identity = .{ .document = document_id, .property_path = property_path },
         .hierarchy_path = hierarchy_path,
         .property_path = property_path,
+        .group = group,
         .values = .{
             .base = sideValue(base_file, nodes.base),
             .ours = sideValue(ours_file, nodes.ours),
@@ -1466,8 +1350,7 @@ fn collectValueField(
         },
         .resolution = resolution,
     });
-    // groupRotations owns the atomic ID for all fields of one rotation.
-    if (operations.items[operation_id].isRotation()) return;
+    if (group != null) return;
     const ids = try arena.alloc(merge_model.OperationId, 1);
     ids[0] = operation_id;
     try atomic_operations.append(arena, .{
@@ -1786,10 +1669,7 @@ fn collectPrefabItemMapFields(
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
 ) merge_model.Error!void {
-    const base_entries = mapEntries(nodes.base);
-    const ours_entries = mapEntries(nodes.ours);
-    const theirs_entries = mapEntries(nodes.theirs);
-    for (base_entries) |entry| {
+    for (try nodes.keys(arena)) |key| {
         try collectPrefabItemField(
             arena,
             operations,
@@ -1800,55 +1680,8 @@ fn collectPrefabItemMapFields(
             item_id,
             item_identity,
             parent_path,
-            entry.key,
-            .{
-                .base = entry.value,
-                .ours = model.findValue(ours_entries, entry.key),
-                .theirs = model.findValue(theirs_entries, entry.key),
-            },
-            base_file,
-            ours_file,
-            theirs_file,
-        );
-    }
-    for (ours_entries) |entry| {
-        if (model.findValue(base_entries, entry.key) != null) continue;
-        try collectPrefabItemField(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            sequence_path,
-            item_id,
-            item_identity,
-            parent_path,
-            entry.key,
-            .{
-                .base = null,
-                .ours = entry.value,
-                .theirs = model.findValue(theirs_entries, entry.key),
-            },
-            base_file,
-            ours_file,
-            theirs_file,
-        );
-    }
-    for (theirs_entries) |entry| {
-        if (model.findValue(base_entries, entry.key) != null or
-            model.findValue(ours_entries, entry.key) != null) continue;
-        try collectPrefabItemField(
-            arena,
-            operations,
-            atomic_operations,
-            document_id,
-            hierarchy_path,
-            sequence_path,
-            item_id,
-            item_identity,
-            parent_path,
-            entry.key,
-            .{ .base = null, .ours = null, .theirs = entry.value },
+            key,
+            nodes.child(key),
             base_file,
             ours_file,
             theirs_file,
@@ -1878,7 +1711,7 @@ fn collectPrefabItemField(
         try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
     if (hasMap(nodes)) {
         if (hasNonMap(nodes)) return error.UnsupportedStructure;
-        if (nodes.base != null and nodes.ours != null and nodes.theirs != null) {
+        if (nodes.isContainer()) {
             return collectPrefabItemMapFields(
                 arena,
                 operations,
@@ -1932,6 +1765,7 @@ fn collectPrefabItemField(
         .property_path = sequence_path,
         .item_id = item_id,
         .item_path = item_path,
+        .group = if (item_identity.override_kind == .property) fields.Group.override(item_identity.property_path.?) else null,
         .values = values,
         .resolution = switch (decision) {
             .ours, .common => if (nodes.ours == null) .remove else .{ .take = .ours },
@@ -1939,8 +1773,7 @@ fn collectPrefabItemField(
             .conflict => .unresolved,
         },
     });
-    // groupRotations owns the atomic ID for all fields of one rotation.
-    if (operations.items[operation_id].isRotation()) return;
+    if (operations.items[operation_id].group != null) return;
     const ids = try arena.alloc(merge_model.OperationId, 1);
     ids[0] = operation_id;
     try atomic_operations.append(arena, .{
@@ -2088,6 +1921,7 @@ fn appendSequenceOperation(
         },
         .hierarchy_path = hierarchy_path,
         .property_path = property_path,
+        .group = if (identity.override_kind == .property) fields.Group.override(identity.property_path.?) else null,
         .values = .{
             .base = sequenceItemValue(base_file, base_item),
             .ours = sequenceItemValue(ours_file, ours_item),
@@ -2518,14 +2352,6 @@ fn findDocument(documents: []const model.Document, class_id: u32, file_id: i64) 
         if (document.class_id == class_id and document.file_id == file_id) return document;
     }
     return null;
-}
-
-fn mapEntries(node: ?*const model.Node) []const model.Entry {
-    const present = node orelse return &.{};
-    return switch (present.*) {
-        .map => |entries| entries,
-        else => &.{},
-    };
 }
 
 fn hasMap(nodes: DocumentNodes) bool {

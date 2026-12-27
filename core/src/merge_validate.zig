@@ -1,4 +1,5 @@
 const std = @import("std");
+const Camera = @import("merge_fields.zig").Camera;
 const merge = @import("merge.zig");
 const merge_identity = @import("merge_identity.zig");
 const merge_model = @import("merge_model.zig");
@@ -367,8 +368,8 @@ pub fn validateForPath(arena: std.mem.Allocator, bytes: []const u8, path: []cons
     try check(arena, bytes, path, null);
 }
 
-pub fn validateParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile) merge_model.Error!void {
-    try checkParsed(arena, parsed, "", null);
+pub fn validateParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8) merge_model.Error!void {
+    try checkParsed(arena, parsed, path, null);
 }
 
 pub fn diagnose(arena: std.mem.Allocator, bytes: []const u8, path: []const u8) std.mem.Allocator.Error!?Diagnostic {
@@ -390,6 +391,13 @@ fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFil
     var index = try Index.init(arena, parsed.documents);
     index.diagnostic = diagnostic;
     try index.requireUniqueFileIds();
+    for (parsed.documents) |doc| {
+        if (doc.class_id != 20) continue;
+        if (!Camera.valid(doc.body.get(Camera.near), doc.body.get(Camera.far), doc.body.get(Camera.projection))) {
+            index.subject(doc.file_id, Camera.near);
+            return index.invalid("Unity would change the camera clip planes on import.");
+        }
+    }
     try index.requireComponentOwnership();
     try index.requireBidirectionalHierarchy();
     if (std.ascii.endsWithIgnoreCase(path, ".prefab")) try index.requireSinglePrefabRoot();
@@ -813,4 +821,16 @@ test "one GameObject can combine colliders but cannot mix physics families or bo
     try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box ++ body2d));
     try testing.expectError(error.InvalidMerge, validate(arena, owner ++ box2d ++ other_box));
     try testing.expectError(error.InvalidMerge, validate(arena, owner ++ "--- !u!143 &5\nCharacterController:\n  m_GameObject: {fileID: 1}\n--- !u!143 &6\nCharacterController:\n  m_GameObject: {fileID: 1}\n"));
+}
+
+test "camera validation checks Unity's minimum clip distance without rejecting orthographic depth" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!20 &1\nCamera:\n  near clip plane: ";
+    // Orthographic cameras can look behind the origin but still require a 0.01 gap.
+    try validate(arena, prefix ++ "-10\n  far clip plane: -2\n  orthographic: 1\n");
+    try testing.expectError(error.InvalidMerge, validate(arena, prefix ++ "-10\n  far clip plane: 200\n  orthographic: 0\n"));
+    try testing.expectError(error.InvalidMerge, validate(arena, prefix ++ "50\n  far clip plane: 50.001\n  orthographic: 1\n"));
+    try validate(arena, prefix ++ "50\n  far clip plane: 50.01\n");
 }

@@ -450,6 +450,7 @@ pub const Model = struct {
 };
 
 pub fn supports(operation: *const core.merge.Operation) bool {
+    if (operation.group != null) return true;
     if (operation.kind == .prefab_override) return true;
     if (operation.kind == .sequence_order) return sequenceOrderSupported(operation);
     if (keyedPairSequenceSupported(operation)) return true;
@@ -478,7 +479,7 @@ pub fn build(
     resolution: core.merge.Resolution,
     plan: ?*const core.merge.MergePlan,
 ) !Model {
-    if (operation.isRotation() and plan != null) return buildRotation(arena, plan.?, operation, resolution);
+    if (operation.group != null and plan != null) return buildGroup(arena, plan.?, operation, resolution);
     if (operation.kind == .prefab_override) return buildPrefabOverride(arena, operation, resolution);
     if (operation.kind == .sequence_order or keyedPairSequenceSupported(operation)) return buildSequenceOrder(arena, operation, resolution, plan);
     if (operation.kind == .reparent) return buildReparent(arena, operation, resolution, plan);
@@ -494,7 +495,7 @@ pub fn build(
                 .remove => null,
             },
         };
-        var builder: Builder = .{ .arena = arena, .documents = @splat(null), .atomic_sequences = operation.review != null };
+        var builder: Builder = .{ .arena = arena, .documents = @splat(null), .review = operation.review };
         try builder.walk(&.{}, "", roots);
         return .{ .documents = @splat(null), .rows = try builder.rows.toOwnedSlice(arena), .roots = roots };
     }
@@ -524,7 +525,7 @@ pub fn build(
     return .{ .documents = documents, .rows = try builder.rows.toOwnedSlice(arena) };
 }
 
-fn rotationNode(member: *const core.merge.Operation, side: core.merge.Side) ?*const Node {
+fn groupNode(member: *const core.merge.Operation, side: core.merge.Side) ?*const Node {
     const value = member.values.get(side) orelse return null;
     const node = value.node orelse return null;
     // A newly inserted override owns its whole list entry; an edited one
@@ -533,7 +534,7 @@ fn rotationNode(member: *const core.merge.Operation, side: core.merge.Side) ?*co
     return node;
 }
 
-fn buildRotation(
+fn buildGroup(
     arena: std.mem.Allocator,
     plan: *const core.merge.MergePlan,
     operation: *const core.merge.Operation,
@@ -552,10 +553,10 @@ fn buildRotation(
             try core.displayPropertyPath(arena, key);
         const choice = if (resolution == .remove) member.resolution else resolution;
         try builder.walk(path, label, .{
-            rotationNode(member, .base),
-            rotationNode(member, .ours),
-            rotationNode(member, .theirs),
-            if (choice == .take) rotationNode(member, choice.take) else null,
+            groupNode(member, .base),
+            groupNode(member, .ours),
+            groupNode(member, .theirs),
+            if (choice == .take) groupNode(member, choice.take) else null,
         });
     }
     return .{ .documents = @splat(null), .rows = try builder.rows.toOwnedSlice(arena) };
@@ -927,7 +928,7 @@ fn scalarNode(arena: std.mem.Allocator, text: []const u8) !*const Node {
 const Builder = struct {
     arena: std.mem.Allocator,
     documents: [4]?properties.Document,
-    atomic_sequences: bool = false,
+    review: ?core.merge.ReviewMetadata = null,
     rows: std.ArrayList(Row) = .empty,
 
     fn walk(self: *Builder, path: []const properties.Segment, label: []const u8, nodes: [4]?*const Node) std.mem.Allocator.Error!void {
@@ -941,7 +942,14 @@ const Builder = struct {
             has_map = has_map or value.* == .map;
             has_seq = has_seq or value.* == .seq;
         };
-        if (has_seq and self.atomic_sequences) return self.append(path, label, nodes);
+        if (self.review) |metadata| {
+            if (has_seq) return self.append(path, label, nodes);
+            // Show a compound conflict at its required path. Selecting an axis
+            // cannot satisfy a choice that belongs to the entire value.
+            if (has_map and path.len != 0) for (metadata.required_paths) |required| {
+                if (@import("merge_review.zig").pathEqual(path, required)) return self.append(path, label, nodes);
+            };
+        }
         const mixed = !map_only and !seq_only and (has_map or has_seq);
         if (mixed) try self.append(path, label, nodes);
         var descendants = false;
@@ -1061,7 +1069,7 @@ test "merge TUI: a rotation choice previews the whole sparse override, not the f
     const suffix = "\n      value: 1\n      objectReference: {fileID: 0}\n";
     var fixture = try core.merge.buildForReview(arena, prefix ++ " []\n", prefix ++ target ++ "x" ++ suffix, prefix ++ target ++ "y" ++ suffix, .{});
     const op = for (fixture.plan.operations) |*member| {
-        if (member.isRotation() and member.values.ours != null) break member;
+        if (member.group != null and member.values.ours != null) break member;
     } else return error.TestUnexpectedResult;
     // Without the Y row, taking Theirs would look like deleting the rotation.
     const preview = try build(arena, op, .{ .take = .theirs }, &fixture.plan);

@@ -2108,8 +2108,8 @@ pub const View = struct {
         self.invalidateResultPreview();
         var input = initial;
         const selected = self.selectedOperation() orelse return;
-        if (selected.isRotation()) {
-            self.state.status = "Choose Ours or Theirs for the entire rotation.";
+        if (selected.group != null) {
+            self.state.status = "Choose Ours or Theirs for the whole group.";
             return ctx.consumeAndRedraw();
         }
         if (self.usesProperties()) {
@@ -2676,7 +2676,7 @@ pub const View = struct {
 
     fn columnText(self: *const View, arena: std.mem.Allocator, operation: *const core.merge.Operation, column: ValueColumn) std.mem.Allocator.Error![]const u8 {
         const pending = self.state.pending orelse operation.resolution;
-        if (operation.isRotation()) {
+        if (operation.group != null) {
             var text: std.ArrayList(u8) = .empty;
             for (self.state.plan.operations) |*member| {
                 if (member.atomic_id != operation.atomic_id) continue;

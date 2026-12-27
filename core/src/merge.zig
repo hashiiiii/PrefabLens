@@ -1495,6 +1495,24 @@ test "a change to a managed reference ID or type cannot inherit edits to the old
     }
 }
 
+test "a managed reference follows its dictionary key when the registry type changes" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!114 &1\nMonoBehaviour:\n  items:\n";
+    const registry = "  references:\n    version: 2\n    RefIds:\n    - rid: 0\n";
+    const red = registry ++ "      type: {class: Red, ns: N, asm: Game}\n";
+    const blue = registry ++ "      type: {class: Blue, ns: N, asm: Game}\n";
+    const initial = head ++ "    m_Keys: [a, b]\n    m_Values: [{rid: 0}, {rid: -2}]\n";
+    const moved = head ++ "    m_Keys: [b, a]\n    m_Values: [{rid: 0}, {rid: -2}]\n";
+    const reordered = head ++ "    m_Keys: [b, a]\n    m_Values: [{rid: -2}, {rid: 0}]\n";
+    // b acquired a link to Red, so choosing Blue requires reviewing the links too.
+    const conflict = try build(arena, initial ++ red, initial ++ blue, moved ++ red);
+    try testing.expectEqual(@as(usize, 1), conflict.plan.unresolvedCount());
+    const independent = try build(arena, initial ++ red, reordered ++ red, initial ++ blue);
+    try testing.expectEqualStrings(reordered ++ blue, try finish(arena, &independent.plan));
+}
+
 test "a new managed link cannot bind to a replacement type with the same ID" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();

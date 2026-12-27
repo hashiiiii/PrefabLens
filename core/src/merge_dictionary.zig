@@ -150,6 +150,46 @@ pub fn contains(list: []const Entry, key: *const model.Node) bool {
     return find(list, key) != null;
 }
 
+// A reference can stay at index zero but move to a different key. Use the
+// same alignment for managed links during planning and local links on save.
+pub const Origins = [2]?*const model.Node;
+pub const ReferenceChild = struct {
+    node: *const model.Node,
+    origins: Origins = @splat(null),
+    field: ?[]const u8,
+    index: usize,
+};
+
+pub fn referenceChildren(arena: std.mem.Allocator, node: *const model.Node, origins: Origins) std.mem.Allocator.Error!?[]const ReferenceChild {
+    const shape = switch (nodeShape(node)) {
+        .shape => |shape| shape,
+        else => return null,
+    };
+    const items = try entries(arena, node, shape) orelse return null;
+    const parallel = shape == .parallel;
+    const children = try arena.alloc(ReferenceChild, if (parallel) 2 * items.len else items.len);
+    for (items, 0..) |entry, i| {
+        children[i] = .{ .node = entry.item, .field = if (parallel) "m_Values" else null, .index = i };
+        // Pair entries already contain their keys. Parallel arrays store them separately.
+        if (parallel) children[items.len + i] = .{ .node = entry.key, .field = "m_Keys", .index = i };
+    }
+    for (origins, 0..) |origin, side| {
+        const input = origin orelse continue;
+        if (!validResult(input, shape)) continue;
+        const source = try entries(arena, input, shape) orelse continue;
+        for (items, 0..) |entry, i| {
+            const matching = find(source, entry.key) orelse continue;
+            children[i].origins[side] = matching.item;
+            if (parallel) children[items.len + i].origins[side] = matching.key;
+        }
+    }
+    return children;
+}
+
+pub fn parallelField(key: []const u8) bool {
+    return std.mem.eql(u8, key, "m_Keys") or std.mem.eql(u8, key, "m_Values");
+}
+
 pub fn keyPath(arena: std.mem.Allocator, prefix: []const u8, key: *const model.Node) std.mem.Allocator.Error![]const u8 {
     const bracket = try keyBracket(arena, key);
     if (prefix.len == 0) return bracket;

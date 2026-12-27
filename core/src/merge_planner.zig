@@ -129,7 +129,7 @@ fn buildSemanticWithOptions(
     for (base.documents) |base_document| {
         const ours_document = findDocument(ours.documents, base_document.class_id, base_document.file_id) orelse continue;
         const theirs_document = findDocument(theirs.documents, base_document.class_id, base_document.file_id) orelse continue;
-        if (!sameFieldSource(base_document, ours_document, theirs_document)) continue;
+        if (!try sameFieldSource(arena, base_document, ours_document, theirs_document)) continue;
         try collectDocumentHeader(
             arena,
             &operations,
@@ -243,7 +243,7 @@ fn collectDocumentHeader(
 // A stable local file ID does not make script fields or prefab overrides
 // portable to a different source. Let the whole-document decision handle
 // both the one-sided replacement and any competing edits in that case.
-fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Document) bool {
+fn sameFieldSource(arena: std.mem.Allocator, base: model.Document, ours: model.Document, theirs: model.Document) std.mem.Allocator.Error!bool {
     if (!merge_identity.sameTargetType(&ours, &theirs)) return false;
     const registry = DocumentNodes{
         .base = merge_identity.managedRefIds(base),
@@ -254,9 +254,9 @@ fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Doc
     if (registry.base != null and (registry.ours == null) != (registry.theirs == null)) return false;
     if (!equalOptional(registry.ours, registry.theirs)) {
         if (equalOptional(registry.base, registry.ours)) {
-            if (retargetsLink(base.body, ours.body, registry.base, registry.theirs)) return false;
+            if (try retargetsLink(arena, base.body, ours.body, registry.base, registry.theirs)) return false;
         } else if (equalOptional(registry.base, registry.theirs)) {
-            if (retargetsLink(base.body, theirs.body, registry.base, registry.ours)) return false;
+            if (try retargetsLink(arena, base.body, theirs.body, registry.base, registry.ours)) return false;
         } else if (!sameBindings(registry.base, registry.ours) or !sameBindings(registry.base, registry.theirs)) {
             // A positional collection merge cannot transfer edits across a new binding.
             return false;
@@ -274,22 +274,30 @@ fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
 
 // A branch can add a link without touching the registry. That link must not
 // silently refer to a different type just because the new object reused its ID.
-fn retargetsLink(before: ?*const model.Node, edited: *const model.Node, original: ?*const model.Node, replacement: ?*const model.Node) bool {
-    if (original == null or replacement == null) return false;
+fn retargetsLink(arena: std.mem.Allocator, before: ?*const model.Node, edited: *const model.Node, original: ?*const model.Node, replacement: ?*const model.Node) std.mem.Allocator.Error!bool {
+    if (original == null or replacement == null or equalOptional(before, edited)) return false;
     if (merge_identity.isManagedLink(edited)) {
         const id = merge_identity.managedId(edited) orelse return false;
-        if (id == -2 or id == -1 or equalOptional(before, edited)) return false;
+        if (id == -2 or id == -1) return false;
         const old = registryEntry(original.?, id) orelse return false;
         const new = registryEntry(replacement.?, id) orelse return false;
         return !equalOptional(old.get("type"), new.get("type"));
     }
+    const children = try dictionary.referenceChildren(arena, edited, .{ before, null });
+    if (children) |aligned| {
+        for (aligned) |child| {
+            if (try retargetsLink(arena, child.origins[0], child.node, original, replacement)) return true;
+        }
+        if (edited.* == .seq) return false;
+    }
     switch (edited.*) {
         .map => |entries| for (entries) |entry| {
-            if (retargetsLink(model.Node.get(before, entry.key), entry.value, original, replacement)) return true;
+            if (children != null and dictionary.parallelField(entry.key)) continue;
+            if (try retargetsLink(arena, model.Node.get(before, entry.key), entry.value, original, replacement)) return true;
         },
         .seq => |items| for (items, 0..) |item, index| {
             const previous = if (before != null and before.?.* == .seq and index < before.?.seq.len) before.?.seq[index] else null;
-            if (retargetsLink(previous, item, original, replacement)) return true;
+            if (try retargetsLink(arena, previous, item, original, replacement)) return true;
         },
         .scalar, .ref => {},
     }
@@ -326,7 +334,7 @@ fn collectRemainingDocuments(
         const ours_document = findDocumentPointer(ours.documents, document_id);
         const theirs_document = findDocumentPointer(theirs.documents, document_id);
         if (base_document != null and ours_document != null and theirs_document != null and
-            sameFieldSource(base_document.?.*, ours_document.?.*, theirs_document.?.*)) continue;
+            try sameFieldSource(arena, base_document.?.*, ours_document.?.*, theirs_document.?.*)) continue;
         if (hasWholeDocumentOperation(operations.items, document_id)) continue;
 
         const decision = decideDocument(base_document, ours_document, theirs_document);

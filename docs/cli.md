@@ -215,6 +215,8 @@ The `merge.conflictStyle` setting and `conflict-marker-size` attribute control m
 If the text merge is clean but semantic resolution is incomplete, the driver emits a whole-file conflict block.  
 Files outside UnityYAML use Git's text or binary fallback with Git's original conflict labels.
 
+When merging into an existing file, PrefabLens keeps the local file's UTF-8 byte order mark, if present. If each input uses either LF or CRLF consistently, inserted lines use the local line ending.
+
 If both sides change a compound field differently, you may need to choose one side for the whole value. For example, PrefabLens keeps a quaternion's four components together, even in a script field or collection item. This also applies to values with the same shape, such as `Vector4`. Transform position and scale still merge by axis.
 
 PrefabLens treats a Transform or RectTransform rotation and its Euler hint as a single choice. It groups per-axis rotation overrides by prefab target and property path, including array indices.

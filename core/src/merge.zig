@@ -98,9 +98,18 @@ fn buildWithOptions(
     context: @import("merge_context.zig").Context,
     review: bool,
 ) Error!BuildResult {
-    const parsed_base = try merge_planner.parseMergeSide(arena, base);
+    const ending = uniformLineEnding(ours);
+    const parsed_base = try merge_planner.parseMergeSide(arena, try matchLineEnding(arena, base, ending));
     const parsed_ours = try merge_planner.parseMergeSide(arena, ours);
-    const parsed_theirs = try merge_planner.parseMergeSide(arena, theirs);
+    const parsed_theirs = try merge_planner.parseMergeSide(arena, try matchLineEnding(arena, theirs, ending));
+    if (ours.len != 0) {
+        // A direct header can share the first line with the file signature.
+        // Patches may replace or move the document, but not the signature.
+        for ([_]source.ParsedFile{ parsed_base, parsed_ours, parsed_theirs }) |file| {
+            if (file.document_spans.len == 0 or file.document_spans[0].whole.start != 0) continue;
+            if (std.mem.startsWith(u8, file.bytes, source.bom)) file.document_spans[0].whole.start = source.bom.len;
+        }
+    }
     var plan = if (review)
         try merge_planner.buildSemanticForReview(arena, parsed_base, parsed_ours, parsed_theirs, context)
     else
@@ -112,6 +121,31 @@ fn buildWithOptions(
         .plan = plan,
         .partial = partial,
     };
+}
+
+// Match the working file before parsing so that spans and replacement text
+// always use the same offsets. Mixed endings and bare CRs stay byte-exact.
+fn uniformLineEnding(bytes: []const u8) ?[]const u8 {
+    const lf = std.mem.countScalar(u8, bytes, '\n');
+    if (lf == 0) return null;
+    const cr = std.mem.countScalar(u8, bytes, '\r');
+    if (cr == 0) return "\n";
+    if (cr == lf and std.mem.count(u8, bytes, "\r\n") == lf) return "\r\n";
+    return null;
+}
+
+fn matchLineEnding(arena: std.mem.Allocator, bytes: []const u8, ending: ?[]const u8) ![]const u8 {
+    const dest = ending orelse return bytes;
+    const original = uniformLineEnding(bytes) orelse return bytes;
+    if (std.mem.eql(u8, original, dest)) return bytes;
+    return std.mem.replaceOwned(u8, arena, bytes, original, dest);
+}
+
+fn fileContent(bytes: []const u8) []const u8 {
+    // A final terminator is optional. Additional blank lines, comments and
+    // directives must still match the replay exactly.
+    const body = std.mem.cutPrefix(u8, bytes, source.bom) orelse bytes;
+    return std.mem.cutSuffix(u8, body, "\r\n") orelse std.mem.cutSuffix(u8, body, "\n") orelse body;
 }
 
 fn verifyTheirsCoverage(
@@ -130,7 +164,7 @@ fn verifyTheirsCoverage(
     }
     if (replay.unresolvedCount() != 0) return error.UnsupportedStructure;
     const replayed = try merge_apply.applyResolved(arena, &replay, false);
-    if (!std.mem.eql(u8, replayed, theirs.bytes)) return error.UnsupportedStructure;
+    if (!std.mem.eql(u8, fileContent(replayed), fileContent(theirs.bytes))) return error.UnsupportedStructure;
 }
 
 fn verifyOursDocumentCoverage(plan: *const MergePlan) Error!void {
@@ -1835,4 +1869,36 @@ test "a new local reference cannot follow a file ID to a different component cla
     const renamed = host ++ "0}\n  name: Changed\n";
     const safe = try build(arena, receiver ++ empty, collider ++ empty, receiver ++ renamed);
     try testing.expectEqualStrings(collider ++ renamed, try finish(arena, &safe.plan));
+}
+
+test "merge keeps the local file format across independent edits" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = "--- !u!114 &1\nMonoBehaviour:\n  score: 1\n  label: old";
+    const windows = "\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  score: 1\r\n  label: new\r\n";
+    const unix = "--- !u!114 &1\nMonoBehaviour:\n  score: 2 # keep\n  label: old\n";
+    // Git can convert line endings without changing either author's intent.
+    const left = try build(arena, base, windows, unix);
+    try testing.expectEqualStrings("\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  score: 2 # keep\r\n  label: new\r\n", try finish(arena, &left.plan));
+    const right = try build(arena, base, unix, windows);
+    try testing.expectEqualStrings("--- !u!114 &1\nMonoBehaviour:\n  score: 2 # keep\n  label: new\n", try finish(arena, &right.plan));
+    // A missing standalone comment is still a failed replay.
+    const commented = "\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  # important\r\n  score: 1\r\n  label: new\r\n";
+    try testing.expectError(error.UnsupportedStructure, build(arena, base, unix, commented));
+}
+
+test "merge keeps a single BOM when the first document changes" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const bom = "\xEF\xBB\xBF";
+    const first = "--- !u!114 &1\nMonoBehaviour:\n  score: 1\n";
+    const old = "--- !u!114 &2\nMonoBehaviour:\n  label: old\n";
+    const new = "--- !u!114 &2\nMonoBehaviour:\n  label: new\n";
+    // Moving a document boundary must not move the file signature with it.
+    const added = try build(arena, bom ++ old, bom ++ new, bom ++ first ++ old);
+    try testing.expectEqualStrings(bom ++ first ++ new, try finish(arena, &added.plan));
+    const removed = try build(arena, bom ++ first ++ old, bom ++ first ++ new, bom ++ old);
+    try testing.expectEqualStrings(bom ++ new, try finish(arena, &removed.plan));
 }

@@ -1,6 +1,8 @@
 const std = @import("std");
 const model = @import("model.zig");
 
+pub const bom = "\xEF\xBB\xBF";
+
 pub const Span = struct {
     start: usize,
     end: usize,

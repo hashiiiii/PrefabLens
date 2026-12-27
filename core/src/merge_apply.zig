@@ -71,7 +71,8 @@ pub fn applyPatches(
         // Several entries can share an offset. Only the emitted prefix tells us
         // whether the preceding entry (possibly another patch) ended its line.
         if (patch.line_ending) |ending| {
-            if (output.items.len != 0 and output.items[output.items.len - 1] != '\n') try output.appendSlice(arena, ending);
+            if (output.items.len != 0 and output.items[output.items.len - 1] != '\n' and
+                !std.mem.eql(u8, output.items, source.bom)) try output.appendSlice(arena, ending);
         }
         try output.appendSlice(arena, patch.replacement);
         cursor = patch.span.end;
@@ -86,6 +87,7 @@ pub fn applyPatches(
         }
     }
     try output.appendSlice(arena, original[cursor..]);
+    if (std.mem.eql(u8, output.items, source.bom)) return "";
     return output.toOwnedSlice(arena);
 }
 

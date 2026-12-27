@@ -191,6 +191,7 @@ fn buildSemanticWithOptions(
         .theirs = theirs,
         .operations = try operations.toOwnedSlice(arena),
         .atomic_operations = try atomic_operations.toOwnedSlice(arena),
+        .reference_inputs = if (indexes.ours.hasReplacements(&indexes.theirs)) .{ indexes.ours, indexes.theirs } else null,
         .collections = try collection_state.bindings.toOwnedSlice(arena),
         .review = review,
     };
@@ -243,7 +244,7 @@ fn collectDocumentHeader(
 // portable to a different source. Let the whole-document decision handle
 // both the one-sided replacement and any competing edits in that case.
 fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Document) bool {
-    if (!std.mem.eql(u8, ours.type_name, theirs.type_name)) return false;
+    if (!merge_identity.sameTargetType(&ours, &theirs)) return false;
     const registry = DocumentNodes{
         .base = merge_identity.managedRefIds(base),
         .ours = merge_identity.managedRefIds(ours),
@@ -261,12 +262,7 @@ fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Doc
             return false;
         }
     }
-    const key: []const u8 = switch (ours.class_id) {
-        114 => "m_Script",
-        1001 => "m_SourcePrefab",
-        else => return true,
-    };
-    return equalOptional(ours.body.get(key), theirs.body.get(key));
+    return ours.class_id != 1001 or equalOptional(ours.body.get("m_SourcePrefab"), theirs.body.get("m_SourcePrefab"));
 }
 
 fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
@@ -409,7 +405,7 @@ fn groupProperties(
             if (target) |ref| ref.guid orelse "" else "",
             @tagName(property),
             switch (property) {
-                .axes => |path| path,
+                .axes, .listener => |path| path,
                 .range => |range| range.low,
                 .rotation => "",
             },
@@ -805,14 +801,8 @@ fn indexedDocumentByFileId(
     index: *const merge_identity.Index,
     file_id: i64,
 ) merge_model.Error!*const model.Document {
-    var found: ?*const model.Document = null;
-    var iterator = index.documents.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.key_ptr.file_id != file_id) continue;
-        if (found != null) return error.InvalidMerge;
-        found = entry.value_ptr.*;
-    }
-    return found orelse error.UnsupportedStructure;
+    const target = index.targets.get(file_id) orelse return error.UnsupportedStructure;
+    return target orelse error.InvalidMerge;
 }
 
 const SubtreeBundles = struct {

@@ -1,5 +1,6 @@
 const std = @import("std");
-const Range = @import("merge_fields.zig").Range;
+const fields = @import("merge_fields.zig");
+const Range = fields.Range;
 const merge = @import("merge.zig");
 const merge_identity = @import("merge_identity.zig");
 const merge_model = @import("merge_model.zig");
@@ -67,6 +68,7 @@ const Index = struct {
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
     all_documents: []const model.Document,
     diagnostic: ?*Diagnostic = null,
+    reference_inputs: ?*const [2]merge_identity.Index = null,
 
     fn init(
         arena: std.mem.Allocator,
@@ -117,27 +119,102 @@ const Index = struct {
                     }
                 }
             }
-            try self.requireNodeReferences(document.body, "", if (registry != null) &ids else null);
+            var origins: Origins = @splat(null);
+            if (self.reference_inputs) |inputs| {
+                for (inputs, &origins) |*input, *origin| {
+                    if (input.document(merge_identity.documentId(document))) |host| origin.* = host.body;
+                }
+            }
+            try self.requireNodeReferences(document.class_id, document.body, "", if (registry != null) &ids else null, origins);
         }
     }
 
+    const Origins = [2]?*const model.Node;
+
+    // A link can resolve in YAML yet become null on import if the target's
+    // class or script changed without changing its file ID.
+    fn compatibleLink(self: *const Index, target: *const model.Document, node: *const model.Node, origins: Origins) bool {
+        const inputs = self.reference_inputs orelse return true;
+        const ours = (inputs[0].targets.get(target.file_id) orelse return true) orelse return false;
+        const theirs = (inputs[1].targets.get(target.file_id) orelse return true) orelse return false;
+        if (merge_identity.sameTargetType(ours, theirs)) return true;
+        for ([_]*const model.Document{ ours, theirs }, origins) |source, origin| {
+            if (merge_identity.sameTargetType(source, target) and model.Node.eql(origin orelse continue, node)) return true;
+        }
+        return false;
+    }
+
+    // Unity can reorder components and sparse overrides without changing the
+    // binding. Use the planner's keys, keeping every part of a listener together.
+    const Binding = struct {
+        indices: std.ArrayList(usize) = .empty,
+        counts: [2]usize = .{ 0, 0 },
+
+        fn key(arena: std.mem.Allocator, kind: merge_identity.SequenceKind, item: *const model.Node) merge_model.Error![]const u8 {
+            var id = merge_identity.sequenceItemId(kind, item) orelse return error.InvalidMerge;
+            if (id.property_path) |path| {
+                if (fields.Group.override(path)) |group| {
+                    if (group == .listener) id.property_path = group.listener;
+                }
+            }
+            return id.key(arena);
+        }
+
+        fn matchOrigins(arena: std.mem.Allocator, kind: merge_identity.SequenceKind, items: []const *model.Node, inputs: Origins) merge_model.Error![]Origins {
+            var bindings: std.StringHashMapUnmanaged(Binding) = .empty;
+            const aligned = try arena.alloc(Origins, items.len);
+            @memset(aligned, @splat(null));
+            for (items, 0..) |item, i| {
+                const entry = try bindings.getOrPut(arena, try key(arena, kind, item));
+                if (!entry.found_existing) entry.value_ptr.* = .{};
+                try entry.value_ptr.indices.append(arena, i);
+            }
+            for (inputs, 0..) |input, side| {
+                const list = input orelse continue;
+                if (list.* != .seq) continue;
+                for (list.seq) |source| {
+                    const binding = bindings.getPtr(try key(arena, kind, source)) orelse continue;
+                    binding.counts[side] += 1;
+                    for (binding.indices.items) |i| {
+                        if (aligned[i][side] != null or !model.Node.eql(items[i], source)) continue;
+                        aligned[i][side] = source;
+                        break;
+                    }
+                }
+                // A method override can disappear while the target stays the same.
+                var groups = bindings.valueIterator();
+                while (groups.next()) |binding| {
+                    const indices = binding.indices.items;
+                    if (binding.counts[side] == indices.len) {
+                        for (indices) |i| {
+                            if (aligned[i][side] == null) break;
+                        } else continue;
+                    }
+                    for (indices) |i| aligned[i][side] = null;
+                }
+            }
+            return aligned;
+        }
+    };
+
     fn requireNodeReferences(
         self: *const Index,
+        class_id: u32,
         node: *const model.Node,
         path: []const u8,
         managed: ?*const IdSet,
+        origins: Origins,
     ) merge_model.Error!void {
         switch (node.*) {
             .ref => |reference| {
-                if (reference.guid == null and reference.file_id != 0 and
-                    !self.documents.contains(reference.file_id))
-                {
-                    if (self.diagnostic) |diagnostic| {
-                        diagnostic.property_path = path;
-                        diagnostic.related_id = reference.file_id;
-                    }
-                    return self.invalid("Reference target is missing.");
+                if (reference.guid != null or reference.file_id == 0) return;
+                const target = self.documents.get(reference.file_id);
+                if (target != null and self.compatibleLink(target.?, node, origins)) return;
+                if (self.diagnostic) |diagnostic| {
+                    diagnostic.property_path = path;
+                    diagnostic.related_id = reference.file_id;
                 }
+                return self.invalid(if (target == null) "Reference target is missing." else "The reference and target type must come from the same input.");
             },
             .map => |entries| {
                 // Only singleton rid mappings are links. Unity reserves -2 for
@@ -152,14 +229,34 @@ const Index = struct {
                         return self.invalid("Managed reference target is missing.");
                     }
                 }
+                // An unchanged target alone cannot justify a different method or argument.
+                var parents = origins;
+                if (self.reference_inputs != null and fields.isListener(node)) {
+                    for (&parents) |*parent| {
+                        if (!model.Node.eql(node, parent.* orelse continue)) parent.* = null;
+                    }
+                }
                 for (entries) |entry| {
-                    const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
-                    try self.requireNodeReferences(entry.value, child, managed);
+                    const child = if (self.diagnostic == null and self.reference_inputs == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
+                    try self.requireNodeReferences(class_id, entry.value, child, managed, .{ model.Node.get(parents[0], entry.key), model.Node.get(parents[1], entry.key) });
                 }
             },
-            .seq => |items| for (items, 0..) |item, index| {
-                const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index });
-                try self.requireNodeReferences(item, child, managed);
+            .seq => |items| {
+                const kind = if (self.reference_inputs != null) merge_identity.sequenceKind(class_id, path) else null;
+                const aligned = if (kind) |k| try Binding.matchOrigins(self.arena, k, items, origins) else null;
+                for (items, 0..) |item, index| {
+                    const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index });
+                    var children: Origins = @splat(null);
+                    if (aligned) |matches| {
+                        children = matches[index];
+                    } else {
+                        for (origins, &children) |origin, *element| {
+                            const source = origin orelse continue;
+                            if (source.* == .seq and index < source.seq.len) element.* = source.seq[index];
+                        }
+                    }
+                    try self.requireNodeReferences(class_id, item, child, managed, children);
+                }
             },
             .scalar => {},
         }
@@ -382,9 +479,14 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, path: []const u8, diagnost
 }
 
 pub fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
+    return checkResult(arena, parsed, path, diagnostic, null);
+}
+
+pub fn checkResult(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic, reference_inputs: ?[2]merge_identity.Index) merge_model.Error!void {
     if (parsed.diagnostics.len != 0) return error.InvalidMerge;
     var index = try Index.init(arena, parsed.documents);
     index.diagnostic = diagnostic;
+    if (reference_inputs) |*inputs| index.reference_inputs = inputs;
     try index.requireUniqueFileIds();
     for (parsed.documents) |doc| {
         const range = Range.forClass(doc.class_id) orelse continue;

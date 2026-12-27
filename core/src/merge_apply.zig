@@ -103,9 +103,9 @@ pub fn applyValidated(arena: std.mem.Allocator, plan: *const merge_model.MergePl
     const patches = try resolvedPatches(arena, plan, path != null);
     const output = try applyPatches(arena, plan.ours.bytes, patches);
     const parsed = try parser.parseSpanned(arena, output);
-    // A pending document choice can still show the base script in the preview.
-    // Only a complete result can be checked against the two candidate scripts.
-    const inputs = if (plan.script_inputs != null and path == null and plan.unresolvedCount() != 0) null else plan.script_inputs;
+    // The preview can still show the base document until the user chooses
+    // a replacement. Only a complete result has a final target type.
+    const inputs = if (plan.reference_inputs != null and path == null and plan.unresolvedCount() != 0) null else plan.reference_inputs;
     try merge_validate.checkResult(arena, parsed, path orelse "", diagnostic, inputs);
     if (diagnostic) |d| d.* = .{ .message = "The output does not match the selected changes." };
     try Projection.verify(arena, plan.ours, patches, parsed);

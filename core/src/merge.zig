@@ -1819,3 +1819,20 @@ test "reordering a component does not bind a typed field to its replacement scri
     const result = try build(arena, root ++ first ++ second ++ original, root ++ second ++ first ++ original, root ++ first ++ second ++ replacement);
     try testing.expectEqualStrings(root ++ second ++ first ++ replacement, try finishForPath(arena, &result.plan, "Owner.prefab"));
 }
+
+test "a new local reference cannot follow a file ID to a different component class" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const receiver = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const collider = "--- !u!65 &1\nBoxCollider:\n  m_IsTrigger: 0\n";
+    const host = "--- !u!114 &2\nMonoBehaviour:\n  choice: {fileID: ";
+    const empty = host ++ "0}\n  name: Original\n";
+    const linked = host ++ "1}\n  name: Original\n";
+    // Unity can display the collider in serialized data while the typed field is null at runtime.
+    try testing.expectError(error.InvalidMerge, build(arena, receiver ++ empty, collider ++ empty, receiver ++ linked));
+    try testing.expectError(error.InvalidMerge, build(arena, receiver ++ empty, receiver ++ linked, collider ++ empty));
+    const renamed = host ++ "0}\n  name: Changed\n";
+    const safe = try build(arena, receiver ++ empty, collider ++ empty, receiver ++ renamed);
+    try testing.expectEqualStrings(collider ++ renamed, try finish(arena, &safe.plan));
+}

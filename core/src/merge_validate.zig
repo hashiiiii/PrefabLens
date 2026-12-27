@@ -68,7 +68,7 @@ const Index = struct {
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
     all_documents: []const model.Document,
     diagnostic: ?*Diagnostic = null,
-    script_inputs: ?*const [2]merge_identity.Index = null,
+    reference_inputs: ?*const [2]merge_identity.Index = null,
 
     fn init(
         arena: std.mem.Allocator,
@@ -120,7 +120,7 @@ const Index = struct {
                 }
             }
             var origins: Origins = @splat(null);
-            if (self.script_inputs) |inputs| {
+            if (self.reference_inputs) |inputs| {
                 for (inputs, &origins) |*input, *origin| {
                     if (input.document(merge_identity.documentId(document))) |host| origin.* = host.body;
                 }
@@ -131,17 +131,15 @@ const Index = struct {
 
     const Origins = [2]?*const model.Node;
 
-    // A MonoBehaviour's fileID can survive a script replacement. A link to the
-    // old type then resolves in YAML but can become null when Unity loads it.
+    // A link can resolve in YAML yet become null on import if the target's
+    // class or script changed without changing its file ID.
     fn compatibleLink(self: *const Index, target: *const model.Document, node: *const model.Node, origins: Origins) bool {
-        const inputs = self.script_inputs orelse return true;
-        if (target.class_id != 114) return true;
-        const id = merge_identity.documentId(target.*);
-        const ours = inputs[0].document(id) orelse return true;
-        const theirs = inputs[1].document(id) orelse return true;
-        if (merge_identity.sameScript(ours, theirs)) return true;
+        const inputs = self.reference_inputs orelse return true;
+        const ours = (inputs[0].targets.get(target.file_id) orelse return true) orelse return false;
+        const theirs = (inputs[1].targets.get(target.file_id) orelse return true) orelse return false;
+        if (merge_identity.sameTargetType(ours, theirs)) return true;
         for ([_]*const model.Document{ ours, theirs }, origins) |source, origin| {
-            if (merge_identity.sameScript(source, target) and model.Node.eql(origin orelse continue, node)) return true;
+            if (merge_identity.sameTargetType(source, target) and model.Node.eql(origin orelse continue, node)) return true;
         }
         return false;
     }
@@ -216,7 +214,7 @@ const Index = struct {
                     diagnostic.property_path = path;
                     diagnostic.related_id = reference.file_id;
                 }
-                return self.invalid(if (target == null) "Reference target is missing." else "The reference and target script must come from the same input.");
+                return self.invalid(if (target == null) "Reference target is missing." else "The reference and target type must come from the same input.");
             },
             .map => |entries| {
                 // Only singleton rid mappings are links. Unity reserves -2 for
@@ -233,18 +231,18 @@ const Index = struct {
                 }
                 // An unchanged target alone cannot justify a different method or argument.
                 var parents = origins;
-                if (self.script_inputs != null and fields.isListener(node)) {
+                if (self.reference_inputs != null and fields.isListener(node)) {
                     for (&parents) |*parent| {
                         if (!model.Node.eql(node, parent.* orelse continue)) parent.* = null;
                     }
                 }
                 for (entries) |entry| {
-                    const child = if (self.diagnostic == null and self.script_inputs == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
+                    const child = if (self.diagnostic == null and self.reference_inputs == null) "" else try std.fmt.allocPrint(self.arena, "{s}{s}{s}", .{ path, if (path.len == 0) "" else ".", entry.key });
                     try self.requireNodeReferences(class_id, entry.value, child, managed, .{ model.Node.get(parents[0], entry.key), model.Node.get(parents[1], entry.key) });
                 }
             },
             .seq => |items| {
-                const kind = if (self.script_inputs != null) merge_identity.sequenceKind(class_id, path) else null;
+                const kind = if (self.reference_inputs != null) merge_identity.sequenceKind(class_id, path) else null;
                 const aligned = if (kind) |k| try Binding.matchOrigins(self.arena, k, items, origins) else null;
                 for (items, 0..) |item, index| {
                     const child = if (self.diagnostic == null) "" else try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ path, index });
@@ -484,11 +482,11 @@ pub fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").Parse
     return checkResult(arena, parsed, path, diagnostic, null);
 }
 
-pub fn checkResult(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic, script_inputs: ?[2]merge_identity.Index) merge_model.Error!void {
+pub fn checkResult(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic, reference_inputs: ?[2]merge_identity.Index) merge_model.Error!void {
     if (parsed.diagnostics.len != 0) return error.InvalidMerge;
     var index = try Index.init(arena, parsed.documents);
     index.diagnostic = diagnostic;
-    if (script_inputs) |*inputs| index.script_inputs = inputs;
+    if (reference_inputs) |*inputs| index.reference_inputs = inputs;
     try index.requireUniqueFileIds();
     for (parsed.documents) |doc| {
         const range = Range.forClass(doc.class_id) orelse continue;

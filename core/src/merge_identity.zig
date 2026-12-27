@@ -7,23 +7,40 @@ const source = @import("source.zig");
 const testing = std.testing;
 
 pub const Index = struct {
-    documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document),
+    documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document) = .empty,
+    // A local link stores no class ID. Two documents with the same file ID
+    // can be offered for conflict resolution but cannot prove a link's type.
+    targets: std.AutoHashMapUnmanaged(i64, ?*const model.Document) = .empty,
 
     pub fn init(arena: std.mem.Allocator, parsed: source.ParsedFile) merge_model.Error!Index {
-        try rejectDuplicateDocuments(arena, parsed.documents);
-        var documents: std.AutoHashMapUnmanaged(merge_model.DocumentId, *const model.Document) = .empty;
-        for (parsed.documents) |*parsed_document| {
-            try documents.put(arena, documentId(parsed_document.*), parsed_document);
+        var result: Index = .{};
+        for (parsed.documents) |*doc| {
+            const entry = try result.documents.getOrPut(arena, documentId(doc.*));
+            if (entry.found_existing) return error.MalformedInput;
+            entry.value_ptr.* = doc;
+            const target = try result.targets.getOrPut(arena, doc.file_id);
+            target.value_ptr.* = if (target.found_existing) null else doc;
         }
-        return .{ .documents = documents };
+        return result;
     }
 
     pub fn document(self: *const Index, id: merge_model.DocumentId) ?*const model.Document {
         return self.documents.get(id);
     }
+
+    pub fn hasReplacements(self: *const Index, other: *const Index) bool {
+        var entries = self.targets.iterator();
+        while (entries.next()) |entry| {
+            const target = other.targets.get(entry.key_ptr.*) orelse continue;
+            if (!sameTargetType(entry.value_ptr.* orelse return true, target orelse return true)) return true;
+        }
+        return false;
+    }
 };
 
-pub fn sameScript(a: *const model.Document, b: *const model.Document) bool {
+pub fn sameTargetType(a: *const model.Document, b: *const model.Document) bool {
+    if (a.class_id != b.class_id or !std.mem.eql(u8, a.type_name, b.type_name)) return false;
+    if (a.class_id != 114) return true;
     const left = a.body.get("m_Script");
     const right = b.body.get("m_Script");
     if (left == null or right == null) return left == right;

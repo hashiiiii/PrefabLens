@@ -173,7 +173,7 @@ pub const Candidate = struct {
             try self.inspect(n, false);
             // Git can combine separate lines without invoking the driver. Even
             // scalar changes can require one decision across multiple fields.
-            if (n.unity and n.changed and self.bothEdited(n.path)) n.relevant = true;
+            if (n.unity and n.changed and self.needsMergeReview(n.path)) n.relevant = true;
             // Source changes can invalidate even unchanged dependents, so their
             // semantic review must survive the changed-path filter.
             if (n.unity and recheck) n.changed = true;
@@ -191,12 +191,21 @@ pub const Candidate = struct {
         }
     }
 
-    fn bothEdited(self: *const Candidate, path: []const u8) bool {
+    fn needsMergeReview(self: *const Candidate, path: []const u8) bool {
         // Snapshots contain the bases, both heads and Git's tentative result.
         const snapshots = self.snapshots.items;
         const bases = snapshots[0 .. snapshots.len - 3];
-        const ours = snapshots[bases.len].get(path) orelse return false;
-        const theirs = snapshots[bases.len + 1].get(path) orelse return false;
+        const local = snapshots[bases.len].get(path);
+        const remote = snapshots[bases.len + 1].get(path);
+        if (local == null or remote == null) {
+            // A one-sided addition retains its exact blob. A different result
+            // can include edits from a former path, so let the rename map
+            // establish the three inputs before accepting it.
+            const accepted = snapshots[bases.len + 2].get(path) orelse return false;
+            return !equalEntry(accepted, local) and !equalEntry(accepted, remote);
+        }
+        const ours = local.?;
+        const theirs = remote.?;
         if (!regular(ours.mode) or !regular(theirs.mode) or equalEntry(ours, theirs)) return false;
         // Only Git has the virtual ancestor in a criss-cross merge. Keep its
         // validated scalar result, but never treat a format change as scalar.

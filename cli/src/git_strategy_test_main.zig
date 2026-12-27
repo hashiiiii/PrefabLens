@@ -527,6 +527,27 @@ fn candidateEncoding(ctx: Context) !void {
 }
 
 fn cleanRenames(ctx: Context) !void {
+    // A rename must not let Git combine two valid intervals into one inverted
+    // interval when the file has no merge driver. All three inputs must survive.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  interval:\n";
+    const original = prefix ++ "    start: 0\n    amount: 5\n    end: 100\n";
+    const later = prefix ++ "    start: 50\n    amount: 5\n    end: 100\n";
+    const earlier = prefix ++ "    start: 0\n    amount: 5\n    end: 10\n";
+    for ([_]bool{ false, true }) |reverse| {
+        const git = try ctx.repo(if (reverse) "interval-remote" else "interval-local", &.{.{ .path = "Assets/A.asset", .base = original, .ours = later, .theirs = earlier }});
+        if (reverse) try git.ok(&.{ "switch", "-q", "remote" });
+        try git.ok(&.{ "mv", "Assets/A.asset", "Assets/B.asset" });
+        try git.ok(&.{ "commit", "-qm", "rename interval" });
+        if (reverse) try git.ok(&.{ "switch", "-q", "local" });
+        try t.expectCode(try git.run(&.{ "merge", "--no-commit", "remote" }), 1, "a renamed interval requires one decision");
+        try markers(git, "Assets/B.asset");
+        try t.require(std.mem.eql(u8, original, try git.output(&.{ "show", ":1:Assets/B.asset" })), "lost interval base");
+        try t.require(std.mem.eql(u8, later, try git.output(&.{ "show", ":2:Assets/B.asset" })), "lost local interval");
+        try t.require(std.mem.eql(u8, earlier, try git.output(&.{ "show", ":3:Assets/B.asset" })), "lost incoming interval");
+        try git.ok(&.{ "merge", "--abort" });
+        try expectFile(git, if (reverse) "Assets/A.asset" else "Assets/B.asset", later);
+    }
+
     try independentAdditions(ctx);
     const plain_base = "--- !u!114 &1\nMonoBehaviour:\n  m_Items: [A, B]\n";
     const plain_edit = "--- !u!114 &1\nMonoBehaviour:\n  m_Items: [A, C]\n";

@@ -72,7 +72,12 @@ pub fn write(
     // A new asset respects the umask. Replacements and rollbacks preserve exact modes.
     if (exact_mode) try atomic.file.setPermissions(io, permissions);
     try atomic.file.sync(io);
-    const mode = (try atomic.file.stat(io)).permissions;
+    // Only a new POSIX file can have its mode masked by umask. Windows
+    // denies stat on the write-only handle returned by createFileAtomic.
+    const mode = if (File.Permissions.has_executable_bit and !exact_mode)
+        (try atomic.file.stat(io)).permissions
+    else
+        permissions;
     if (before) |original| {
         const target = try original.lock(io, arena, dir, name);
         defer target.close(io);

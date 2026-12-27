@@ -242,16 +242,72 @@ fn collectDocumentHeader(
 // portable to a different source. Let the whole-document decision handle
 // both the one-sided replacement and any competing edits in that case.
 fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Document) bool {
-    // Only deletion can hide a registry from the final reference check.
-    // Adding one is safe alongside independent edits to existing fields.
-    if (merge_identity.managedRefIds(base) != null and
-        (merge_identity.managedRefIds(ours) == null) != (merge_identity.managedRefIds(theirs) == null)) return false;
+    if (!std.mem.eql(u8, ours.type_name, theirs.type_name)) return false;
+    const registry = DocumentNodes{
+        .base = merge_identity.managedRefIds(base),
+        .ours = merge_identity.managedRefIds(ours),
+        .theirs = merge_identity.managedRefIds(theirs),
+    };
+    // Deletion can hide a registry from the final reference check.
+    if (registry.base != null and (registry.ours == null) != (registry.theirs == null)) return false;
+    if (!equalOptional(registry.ours, registry.theirs)) {
+        if (equalOptional(registry.base, registry.ours)) {
+            if (retargetsLink(base.body, ours.body, registry.base, registry.theirs)) return false;
+        } else if (equalOptional(registry.base, registry.theirs)) {
+            if (retargetsLink(base.body, theirs.body, registry.base, registry.ours)) return false;
+        } else if (!sameBindings(registry.base, registry.ours) or !sameBindings(registry.base, registry.theirs)) {
+            // A positional collection merge cannot transfer edits across a new binding.
+            return false;
+        }
+    }
     const key: []const u8 = switch (ours.class_id) {
         114 => "m_Script",
         1001 => "m_SourcePrefab",
         else => return true,
     };
     return equalOptional(ours.body.get(key), theirs.body.get(key));
+}
+
+fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
+    if (registry.* == .seq) for (registry.seq) |item| {
+        if (merge_identity.managedId(item) == id) return item;
+    };
+    return null;
+}
+
+// A branch can add a link without touching the registry. That link must not
+// silently refer to a different type just because the new object reused its ID.
+fn retargetsLink(before: ?*const model.Node, edited: *const model.Node, original: ?*const model.Node, replacement: ?*const model.Node) bool {
+    if (original == null or replacement == null) return false;
+    if (merge_identity.isManagedLink(edited)) {
+        const id = merge_identity.managedId(edited) orelse return false;
+        if (id == -2 or id == -1 or equalOptional(before, edited)) return false;
+        const old = registryEntry(original.?, id) orelse return false;
+        const new = registryEntry(replacement.?, id) orelse return false;
+        return !equalOptional(old.get("type"), new.get("type"));
+    }
+    switch (edited.*) {
+        .map => |entries| for (entries) |entry| {
+            if (retargetsLink(model.Node.get(before, entry.key), entry.value, original, replacement)) return true;
+        },
+        .seq => |items| for (items, 0..) |item, index| {
+            const previous = if (before != null and before.?.* == .seq and index < before.?.seq.len) before.?.seq[index] else null;
+            if (retargetsLink(previous, item, original, replacement)) return true;
+        },
+        .scalar, .ref => {},
+    }
+    return false;
+}
+
+fn sameBindings(base: ?*const model.Node, side: ?*const model.Node) bool {
+    const original = base orelse return false;
+    const selected = side orelse return false;
+    if (original.* != .seq or selected.* != .seq or original.seq.len != selected.seq.len) return false;
+    for (original.seq, selected.seq) |before, after| {
+        if (!equalOptional(before.get("rid"), after.get("rid")) or
+            !equalOptional(before.get("type"), after.get("type"))) return false;
+    }
+    return true;
 }
 
 fn collectRemainingDocuments(
@@ -1324,10 +1380,20 @@ fn collectField(
             return collectSequence(arena, operations, atomic_operations, document_id, hierarchy_path, property_path, kind, nodes, base_file, ours_file, theirs_file, component_owners);
         }
     }
-    if (equalSourceValue(base_file, nodes.base, ours_file, nodes.ours) and
-        equalSourceValue(base_file, nodes.base, theirs_file, nodes.theirs)) return;
+    const ours_comment = ours_file.entryComment(nodes.ours);
+    const theirs_comment = theirs_file.entryComment(nodes.theirs);
+    const same_comment = std.mem.eql(u8, ours_comment, theirs_comment);
+    const unchanged_ours = equalSourceValue(base_file, nodes.base, ours_file, nodes.ours);
+    const unchanged_theirs = equalSourceValue(base_file, nodes.base, theirs_file, nodes.theirs);
+    if (same_comment and unchanged_ours and unchanged_theirs) return;
 
-    const decision = decide(nodes.base, nodes.ours, nodes.theirs);
+    // A token-only decision can discard an edit to the rest of the same line.
+    const decision: Decision = if (same_comment) decide(nodes.base, nodes.ours, nodes.theirs) else blk: {
+        const original = base_file.entryComment(nodes.base);
+        if (unchanged_ours and std.mem.eql(u8, original, ours_comment)) break :blk .theirs;
+        if (unchanged_theirs and std.mem.eql(u8, original, theirs_comment)) break :blk .ours;
+        break :blk .conflict;
+    };
     const resolution: merge_model.Resolution = switch (decision) {
         .ours, .common => if (nodes.ours == null) .remove else .{ .take = .ours },
         .theirs => if (nodes.theirs == null) .remove else .{ .take = .theirs },
@@ -1592,7 +1658,7 @@ fn collectSequence(
         order_has_conflict = true;
         if (!isPrefabSequenceKind(kind)) sequence_has_conflict = true;
     }
-    const merged_bytes = try renderSequence(
+    const merged = try renderSequence(
         arena,
         order.items,
         items,
@@ -1612,7 +1678,7 @@ fn collectSequence(
         base_file,
         ours_file,
         theirs_file,
-        merged_bytes,
+        merged,
         if (isPrefabSequenceKind(kind)) order_has_conflict else sequence_has_conflict,
         kind == .components and component_atomic_ids.items.len != 0 and
             !has_sequence_item_change and sameRetainedOrder(items.ours, order.items),
@@ -1991,10 +2057,11 @@ fn appendOrderOperation(
     base_file: source.ParsedFile,
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
-    merged_bytes: []const u8,
+    merged: merge_model.SideValue,
     has_conflict: bool,
     keep_ours: bool,
 ) std.mem.Allocator.Error!void {
+    const merged_bytes = merged.bytes;
     var ours_value = sequenceSideValue(ours_file, nodes.ours);
     const replacement = if (keep_ours)
         if (ours_value) |value| value.bytes else ""
@@ -2005,10 +2072,12 @@ fn appendOrderOperation(
     if (!keep_ours and !has_conflict and merged_bytes.len == 0) {
         ours_value = sequenceEmptyPatchValue(ours_file, nodes.ours);
     }
-    var theirs_value = sequenceSideValue(theirs_file, nodes.theirs);
-    if (!has_conflict or keep_ours) {
-        if (theirs_value) |*value| value.bytes = replacement;
-    }
+    // A computed order is not a source span. Keep its items with its bytes
+    // so the writer cannot substitute an entire unmerged input entry.
+    const theirs_value = if (keep_ours or has_conflict or equalOptional(nodes.theirs, merged.node))
+        sequenceSideValue(theirs_file, nodes.theirs)
+    else
+        merge_model.SideValue{ .node = merged.node, .bytes = replacement, .span = null };
     try operations.append(arena, .{
         .id = @intCast(operations.items.len),
         .atomic_id = atomic_id,
@@ -2046,8 +2115,9 @@ fn renderSequence(
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
     nodes: DocumentNodes,
-) merge_model.Error![]const u8 {
+) merge_model.Error!merge_model.SideValue {
     var output: std.ArrayList(u8) = .empty;
+    var selected_nodes: std.ArrayList(*model.Node) = .empty;
     const destination_indent = merge_yaml.sequenceIndent(ours_file, nodes.ours) orelse
         merge_yaml.sequenceFieldIndent(ours_file, nodes.ours) orelse
         merge_yaml.sequenceIndent(base_file, nodes.base) orelse
@@ -2070,6 +2140,10 @@ fn renderSequence(
                 theirs_item.?.node,
             )) orelse selected;
         }
+        try selected_nodes.append(arena, @constCast(selected.node));
+        if (output.items.len > 0 and output.items[output.items.len - 1] != '\n') {
+            try output.appendSlice(arena, ours_file.lineEndingAt(ours_file.bytes.len));
+        }
         const selected_file = switch (selected.side) {
             .base => base_file,
             .ours => ours_file,
@@ -2089,7 +2163,9 @@ fn renderSequence(
         }
         try appendOursGap(arena, &output, ours_file, items.ours, id);
     }
-    return output.toOwnedSlice(arena);
+    const sequence = try arena.create(model.Node);
+    sequence.* = .{ .seq = try selected_nodes.toOwnedSlice(arena) };
+    return .{ .node = sequence, .bytes = try output.toOwnedSlice(arena), .span = null };
 }
 
 fn sequenceEmptyPatchValue(file: source.ParsedFile, node: ?*const model.Node) ?merge_model.SideValue {

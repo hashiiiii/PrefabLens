@@ -22,8 +22,9 @@ pub fn build(b: *std.Build) void {
     test_opts.addOption([]const u8, "fixture_root", fixture_root);
     const test_options_mod = test_opts.createModule();
 
+    const core_source = b.path("core/src/root.zig");
     const core_mod = b.addModule("core", .{
-        .root_source_file = b.path("core/src/root.zig"),
+        .root_source_file = core_source,
         .target = target,
     });
     const vaxis_dep = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
@@ -61,7 +62,13 @@ pub fn build(b: *std.Build) void {
 
     const core_tests = b.addTest(.{
         .name = "core-test",
-        .root_module = core_mod,
+        // A test root has no executable to inherit its optimization mode from.
+        // The shared module must still inherit ReleaseFast from perf-scan.
+        .root_module = b.createModule(.{
+            .root_source_file = core_source,
+            .target = target,
+            .optimize = optimize,
+        }),
     });
     const cli_test_mod = b.createModule(.{
         .root_source_file = b.path("cli/src/main.zig"),

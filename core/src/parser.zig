@@ -863,11 +863,7 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
             try parseNestedValue(p, indent, depth)
         else
             try parseValue(p, kv.value, depth);
-        if (p.track_source and kv.has_colon) {
-            const key_start = line.content.start + (@intFromPtr(kv.key.ptr) - @intFromPtr(line.text.ptr));
-            const value_start = line.content.start + (@intFromPtr(kv.value.ptr) - @intFromPtr(line.text.ptr));
-            try p.entry_spans.put(p.arena, value, .{ .whole = line.whole, .key = .{ .start = key_start, .end = key_start + kv.key.len }, .value = .{ .start = value_start, .end = value_start + kv.value.len } });
-        }
+        if (kv.has_colon) try putEntrySpan(p, value, kv, line.whole, .invalid_map_entry);
         try entries.append(p.arena, .{ .key = kv.key, .value = value });
     }
     const node = try makeNode(p.arena, .{ .map = try entries.toOwnedSlice(p.arena) });
@@ -879,7 +875,7 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
 // Value of a "key:" line with nothing after the colon: a deeper-indented nested block,
 // or a block sequence whose dashes line up at the key's own indent (a Unity convention,
 // where `m_Component:` is immediately followed by `- component: {...}` at the same column).
-// If neither, an empty map.
+// A blank value is an empty scalar. Only an explicit {} denotes an empty map.
 fn parseNestedValue(p: *Parser, key_indent: usize, depth: usize) Error!*Node {
     if (p.peek()) |next| {
         const is_dash = std.mem.startsWith(u8, next.text, "- ") or std.mem.eql(u8, next.text, "-");
@@ -887,7 +883,7 @@ fn parseNestedValue(p: *Parser, key_indent: usize, depth: usize) Error!*Node {
             return parseBlock(p, next.indent, depth + 1);
         }
     }
-    return emptyMap(p.arena);
+    return makeNode(p.arena, .{ .scalar = "" });
 }
 
 fn parseSeq(p: *Parser, indent: usize, depth: usize) Error!*Node {
@@ -980,6 +976,12 @@ fn putEntrySpan(
         try p.diagnostics.append(p.arena, diagnostic);
         return;
     };
+    if (value.* == .scalar and value_span.start == value_span.end) {
+        // Empty values still have an editable token position after the separator.
+        var position = value_span.start;
+        if (position < p.source_bytes.len and p.source_bytes[position] == ' ') position += 1;
+        try p.node_spans.put(p.arena, value, .{ .start = position, .end = position });
+    }
     try p.entry_spans.put(p.arena, value, .{
         .whole = whole orelse {
             try p.diagnostics.append(p.arena, diagnostic);

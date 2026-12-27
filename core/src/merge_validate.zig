@@ -62,11 +62,6 @@ const Physics = struct {
 
 const IdSet = std.AutoHashMapUnmanaged(i64, void);
 
-fn managedId(node: *const model.Node) ?i64 {
-    const value = model.Node.asScalar(node.get("rid")) orelse return null;
-    return std.fmt.parseInt(i64, value, 10) catch null;
-}
-
 const Index = struct {
     arena: std.mem.Allocator,
     documents: std.AutoHashMapUnmanaged(i64, *const model.Document),
@@ -115,7 +110,7 @@ const Index = struct {
                 self.subject(document.file_id, "references.RefIds");
                 if (entries.* != .seq) return self.invalid("Invalid managed reference registry.");
                 for (entries.seq) |item| {
-                    const id = managedId(item) orelse return self.invalid("Invalid managed reference ID.");
+                    const id = merge_identity.managedId(item) orelse return self.invalid("Invalid managed reference ID.");
                     if ((try ids.getOrPut(self.arena, id)).found_existing) {
                         if (self.diagnostic) |diagnostic| diagnostic.related_id = id;
                         return self.invalid("Duplicate managed reference ID.");
@@ -147,8 +142,8 @@ const Index = struct {
             .map => |entries| {
                 // Only singleton rid mappings are links. Unity reserves -2 for
                 // null and -1 for unknown; zero is a valid object ID.
-                if (managed != null and entries.len == 1 and std.mem.eql(u8, entries[0].key, "rid")) {
-                    const id = managedId(node) orelse return self.invalid("Invalid managed reference ID.");
+                if (managed != null and merge_identity.isManagedLink(node)) {
+                    const id = merge_identity.managedId(node) orelse return self.invalid("Invalid managed reference ID.");
                     if (id != -2 and id != -1 and !managed.?.contains(id)) {
                         if (self.diagnostic) |diagnostic| {
                             diagnostic.property_path = path;
@@ -386,7 +381,7 @@ fn check(arena: std.mem.Allocator, bytes: []const u8, path: []const u8, diagnost
     try checkParsed(arena, parsed, path, diagnostic);
 }
 
-fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
+pub fn checkParsed(arena: std.mem.Allocator, parsed: @import("source.zig").ParsedFile, path: []const u8, diagnostic: ?*Diagnostic) merge_model.Error!void {
     if (parsed.diagnostics.len != 0) return error.InvalidMerge;
     var index = try Index.init(arena, parsed.documents);
     index.diagnostic = diagnostic;
@@ -541,7 +536,7 @@ test "merge planner: moves a Transform between a parent and the root" {
     try testing.expectEqualStrings(fixture.base, try merge.finish(arena, &from_root.plan));
 }
 
-test "merge resolve: a hierarchy cycle remains a take-side choice" {
+test "merge resolve: a hierarchy cycle can be selected but not finalized" {
     const fixture = merge_test_support.load("reparent-cycle", true);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -549,7 +544,9 @@ test "merge resolve: a hierarchy cycle remains a take-side choice" {
     var built = try merge.build(arena, fixture.base, fixture.ours, fixture.theirs);
     const operation = merge_test_support.findOperationByKind(&built.plan, .reparent).?;
     try merge.resolve(arena, &built.plan, operation.id, .{ .take = .theirs });
-    try testing.expectEqualStrings(fixture.theirs, try merge.finish(arena, &built.plan));
+    try testing.expectError(error.InvalidMerge, merge.finish(arena, &built.plan));
+    try merge.resolve(arena, &built.plan, operation.id, .{ .take = .ours });
+    try testing.expectEqualStrings(fixture.ours, try merge.finish(arena, &built.plan));
 }
 
 test "merge validation: rejects duplicate file identifiers" {

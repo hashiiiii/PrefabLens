@@ -107,7 +107,7 @@ fn buildWithOptions(
         try merge_planner.buildSemanticWithContext(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyTheirsCoverage(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyOursDocumentCoverage(&plan);
-    const partial = try merge_apply.applyValidated(arena, &plan, null);
+    const partial = try merge_apply.applyValidated(arena, &plan, null, null);
     return .{
         .plan = plan,
         .partial = partial,
@@ -176,27 +176,31 @@ pub fn resolve(
             if (atomic.kind == .component and
                 (operation.kind == .sequence_membership or operation.kind == .component))
             {
-                component_custom = validateComponentCustom(arena, plan, operation, atomic, value) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => null,
-                };
+                component_custom = try validateComponentCustom(arena, plan, operation, atomic, value);
             } else if (atomic.kind == .game_object and operation.kind == .game_object) {
                 document_custom = operation.id;
+                _ = try validateCustomDocument(arena, plan, operation, customKeepSide(operation), value);
+            } else if (operation.collection == null) {
+                if (atomic.operation_ids.len != 1 or !supportsCustomResolution(plan, operation_id)) return error.InvalidResolution;
+                _ = try merge_apply.parseCustomValue(arena, value);
             }
             stored_resolution = .{ .custom = try arena.dupe(u8, value) };
         },
         .remove => {},
     }
     const previous = try arena.alloc(merge_model.Resolution, atomic.operation_ids.len);
-    for (atomic.operation_ids) |id| {
-        const member = merge_model.operationById(plan, id) orelse
-            return error.InvalidResolution;
-        if (member.atomic_id != atomic.id) return error.InvalidResolution;
-    }
-    const keep_side = customKeepSide(operation);
     for (atomic.operation_ids, previous) |id, *old_resolution| {
-        const member = merge_model.operationById(plan, id).?;
+        const member = merge_model.operationById(plan, id) orelse return error.InvalidResolution;
+        if (member.atomic_id != atomic.id) return error.InvalidResolution;
         old_resolution.* = member.resolution;
+    }
+    // A failed edit must leave the previous choice intact for every member.
+    errdefer for (atomic.operation_ids, previous) |id, old_resolution| {
+        merge_model.operationById(plan, id).?.resolution = old_resolution;
+    };
+    const keep_side = customKeepSide(operation);
+    for (atomic.operation_ids) |id| {
+        const member = merge_model.operationById(plan, id).?;
         // A sparse override can be absent on the chosen side. Remove only
         // the missing member, not the entire group.
         if (stored_resolution == .take and member.group != null and member.values.get(stored_resolution.take) == null) {
@@ -221,21 +225,9 @@ pub fn resolve(
             member.resolution = stored_resolution;
         }
     }
-    errdefer {
-        for (atomic.operation_ids, previous) |id, old_resolution| {
-            merge_model.operationById(plan, id).?.resolution = old_resolution;
-        }
-    }
-    if (operation.collection) |reference| {
-        @import("merge_binding.zig").validateSelection(arena, plan, reference) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {},
-        };
-    }
-    _ = merge_apply.applyResolved(arena, plan, false) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
-    };
+    // A valid local choice may still need another choice to restore a reference.
+    // Check cross-document constraints only when the complete result is available.
+    if (operation.collection) |reference| try @import("merge_binding.zig").validateSelection(arena, plan, reference);
 }
 
 const ComponentCustom = struct {
@@ -277,20 +269,7 @@ fn validateComponentCustom(
     if (membership_operation.values.get(membership_side) == null or
         document_operation.values.get(membership_side) == null)
         return error.InvalidResolution;
-    const selected_document = componentDocument(plan, document_operation, membership_side) orelse
-        return error.InvalidResolution;
-
-    const parsed = merge_planner.parseMergeSide(arena, value) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidResolution,
-    };
-    if (parsed.documents.len != 1) return error.InvalidResolution;
-    const custom_document = parsed.documents[0];
-    if (custom_document.class_id != document_operation.identity.document.class_id or
-        custom_document.file_id != document_operation.identity.document.file_id or
-        !std.mem.eql(u8, custom_document.type_name, selected_document.type_name) or
-        custom_document.stripped != selected_document.stripped)
-        return error.InvalidResolution;
+    const custom_document = try validateCustomDocument(arena, plan, document_operation, membership_side, value);
     const owner = custom_document.body.get("m_GameObject") orelse
         return error.InvalidResolution;
     if (owner.* != .ref or owner.ref.guid != null or
@@ -302,6 +281,20 @@ fn validateComponentCustom(
         .document_id = document_operation.id,
         .membership_side = membership_side,
     };
+}
+
+fn validateCustomDocument(arena: std.mem.Allocator, plan: *const MergePlan, operation: *const Operation, side: Side, value: []const u8) Error!model.Document {
+    const selected = componentDocument(plan, operation, side) orelse return error.InvalidResolution;
+    const parsed = merge_planner.parseMergeSide(arena, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidResolution,
+    };
+    if (parsed.documents.len != 1) return error.InvalidResolution;
+    const custom = parsed.documents[0];
+    if (custom.class_id != selected.class_id or custom.file_id != selected.file_id or
+        !std.mem.eql(u8, custom.type_name, selected.type_name) or custom.stripped != selected.stripped)
+        return error.InvalidResolution;
+    return custom;
 }
 
 fn componentDocument(
@@ -351,7 +344,10 @@ fn offersBothOrders(plan: @import("merge_value.zig").Plan, conflict: @import("me
 pub fn combinedCollectionValue(arena: std.mem.Allocator, plan: *const MergePlan, operation_id: OperationId, order: @import("merge_value.zig").Order) Error![]const u8 {
     const operation = merge_model.operationByIdConst(plan, operation_id) orelse return error.InvalidResolution;
     const ref = operation.collection orelse return error.InvalidResolution;
-    const combined = @import("merge_value.zig").combined(arena, plan.collections[ref.binding].plan.conflicts[ref.conflict], order) catch |err| switch (err) {
+    const collection = plan.collections[ref.binding].plan;
+    const conflict = collection.conflicts[ref.conflict];
+    if (!offersBothOrders(collection, conflict)) return error.InvalidResolution;
+    const combined = @import("merge_value.zig").combined(arena, conflict, order) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResolution,
     };
@@ -401,11 +397,20 @@ fn equalOptionalValues(a: ?SideValue, b: ?SideValue) bool {
 // The destination, not a temporary Git input name, determines whether a
 // multi-root hierarchy is a valid scene or an invalid prefab.
 pub fn finishForPath(arena: std.mem.Allocator, plan: *const MergePlan, path: []const u8) Error![]const u8 {
-    return merge_apply.applyValidated(arena, plan, path);
+    return merge_apply.applyValidated(arena, plan, path, null);
+}
+
+pub fn diagnoseResult(arena: std.mem.Allocator, plan: *const MergePlan, path: []const u8) std.mem.Allocator.Error!?validation.Diagnostic {
+    var diagnostic: validation.Diagnostic = .{};
+    _ = merge_apply.applyValidated(arena, plan, path, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return diagnostic,
+    };
+    return null;
 }
 
 pub fn finish(arena: std.mem.Allocator, plan: *const MergePlan) Error![]const u8 {
-    return merge_apply.applyResolved(arena, plan, true);
+    return finishForPath(arena, plan, "");
 }
 
 test "review collection group previews automatic fields and accepts whole item edits" {
@@ -555,6 +560,9 @@ test "review keyed collection exposes the original item map" {
     try testing.expectEqual(@as(usize, 1), operation.review.?.required_paths.len);
     try testing.expectEqual(@as(usize, 0), operation.review.?.required_paths[0].len);
     try testing.expectEqualStrings("{key: a, value: 2}", operation.review.?.preview.?.bytes);
+    // Duplicate keys would make the independent edit to b ambiguous.
+    try testing.expectError(error.InvalidResolution, resolve(arena, &built.plan, operation.id, .{ .custom = "{key: b, value: 5}" }));
+    try testing.expectEqual(@as(usize, 1), built.plan.unresolvedCount());
     try resolve(arena, &built.plan, operation.id, .{ .custom = "{key: a, value: 5}" });
     try testing.expectEqualStrings(
         prefix ++ "[{key: a, value: 5}, {key: b, value: 4}]\n",
@@ -1256,7 +1264,7 @@ test "joint deletions preserve the last block mapping rather than emitting YAML 
     const base = head ++ comment ++ a ++ b ++ tail;
     const ours = head ++ comment ++ a ++ tail;
     const theirs = head ++ comment ++ b ++ tail;
-    // The parser also represents blank YAML as an empty map, so compare actual bytes.
+    // The explicit mapping must survive without turning the adjacent blank scalar into a map.
     inline for (.{ .{ ours, theirs }, .{ theirs, ours } }) |sides| {
         const built = try build(arena, base, sides[0], sides[1]);
         try testing.expectEqualStrings(head ++ " {}" ++ comment ++ tail, try finish(arena, &built.plan));
@@ -1411,4 +1419,207 @@ test "camera edits require one choice only when their combination would change o
     try testing.expectEqualStrings(theirs, try finishForPath(arena, &built.plan, "Camera.asset"));
     const compatible = try build(arena, base, theirs, prefix ++ "2\n  far clip plane: 1000\n");
     try testing.expectEqualStrings(prefix ++ "2\n  far clip plane: 10\n", try finish(arena, &compatible.plan));
+}
+
+test "all final results reject dangling references, even without a destination path" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  target: ";
+    var built = try build(arena, prefix ++ "{fileID: 0}\n", prefix ++ "{fileID: 1}\n", prefix ++ "{fileID: 0, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n");
+    // A different choice may restore the target, so validation belongs at completion.
+    try resolve(arena, &built.plan, 0, .{ .custom = "{fileID: 99}" });
+    try testing.expectError(error.InvalidMerge, finish(arena, &built.plan));
+    try testing.expectError(error.InvalidMerge, finishForPath(arena, &built.plan, "Object.asset"));
+    try resolve(arena, &built.plan, 0, .{ .take = .ours });
+    try testing.expectEqualStrings(prefix ++ "{fileID: 1}\n", try finish(arena, &built.plan));
+}
+
+test "a change to a managed reference ID or type cannot inherit edits to the old payload" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const host = "--- !u!114 &1\nMonoBehaviour:\n  entry: {rid: ";
+    const registry = "}\n  references:\n    version: 2\n    RefIds:\n    - rid: ";
+    const original = host ++ "42" ++ registry ++ "42\n";
+    const red = "      type: {class: Red, ns: N, asm: Project}\n";
+    const blue = "      type: {class: Blue, ns: N, asm: Project}\n";
+    const payload = "      data: {damage: 4}\n";
+    const base = original ++ red ++ payload;
+    const edited = original ++ red ++ "      data: {damage: 8}\n";
+    // Both branches are internally valid. Checking only for dangling links misses a wrong recipient.
+    const replacements = [_][]const u8{ original ++ blue ++ payload, host ++ "99" ++ registry ++ "99\n" ++ red ++ payload };
+    for (replacements) |replacement| {
+        var result = try build(arena, base, replacement, edited);
+        try testing.expectEqual(@as(usize, 1), result.plan.unresolvedCount());
+        try resolve(arena, &result.plan, 0, .{ .take = .ours });
+        try testing.expectEqualStrings(replacement, try finish(arena, &result.plan));
+        try resolve(arena, &result.plan, 0, .{ .take = .theirs });
+        try testing.expectEqualStrings(edited, try finish(arena, &result.plan));
+        const reversed = try buildForReview(arena, base, edited, replacement, .{});
+        try testing.expectEqual(@as(usize, 1), reversed.plan.unresolvedCount());
+    }
+}
+
+test "a new managed link cannot bind to a replacement type with the same ID" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!114 &1\nMonoBehaviour:\n  links: ";
+    const registry = "\n  references:\n    version: 2\n    RefIds:\n    - rid: 0\n";
+    const old = "      type: {class: Red, ns: N, asm: Game}\n";
+    const new = "      type: {class: Blue, ns: N, asm: Game}\n";
+    const original = head ++ "[{rid: 0}, {rid: -2}]" ++ registry;
+    const alias = head ++ "[{rid: 0}, {rid: 0}]" ++ registry ++ old;
+    // The ID exists on both branches, so a missing-target check alone would pass.
+    const forward = try build(arena, original ++ old, original ++ new, alias);
+    const reverse = try buildForReview(arena, original ++ old, alias, original ++ new, .{});
+    try testing.expectEqual(@as(usize, 1), forward.plan.unresolvedCount());
+    try testing.expectEqual(@as(usize, 1), reverse.plan.unresolvedCount());
+    const independent = try build(arena, original ++ old, original ++ new, original ++ old ++ "  score: 1\n");
+    try testing.expectEqualStrings(original ++ new ++ "  score: 1\n", try finish(arena, &independent.plan));
+}
+
+test "a replacement at EOF cannot swallow a sibling in the destination" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\r\nMonoBehaviour:\r\n";
+    const base = header ++ "  bounds: {x: 0, y: 0} # old\r\n";
+    const added = "  added: 9\r\n";
+    // The parser would accept a joined line because everything after the hash is a comment.
+    const changed = header ++ "  bounds: {x: 1, y: 0} # new";
+    const result = try build(arena, base, base ++ added, changed);
+    try testing.expectEqualStrings(changed ++ "\r\n" ++ added, try finish(arena, &result.plan));
+    const reversed = try build(arena, base, changed, base ++ added);
+    try testing.expectEqualStrings(changed ++ "\r\n" ++ added, try finish(arena, &reversed.plan));
+}
+
+test "a prepended key stays before the edited entry on either side" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  data: ";
+    const base = prefix ++ "[{key: a, value: 1}]\n";
+    const added = prefix ++ "[{key: x, value: 3}, {key: a, value: 1}]\n";
+    const edited = prefix ++ "[{key: a, value: 2}]\n";
+    const expected = prefix ++ "[{key: x, value: 3}, {key: a, value: 2}]\n";
+    // Git can supply either branch as Ours without changing the insertion point.
+    const forward = try build(arena, base, edited, added);
+    try testing.expectEqualStrings(expected, try finish(arena, &forward.plan));
+    const reverse = try build(arena, base, added, edited);
+    try testing.expectEqualStrings(expected, try finish(arena, &reverse.plan));
+}
+
+test "resolving a parallel dictionary deletion keeps the following value with its key" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  data: ";
+    const base = prefix ++ "{m_Keys: [a, b], m_Values: [1, 2]}\n";
+    const removed = prefix ++ "{m_Keys: [b], m_Values: [2]}\n";
+    const edited = prefix ++ "{m_Keys: [a, b], m_Values: [3, 4]}\n";
+    var result = try buildForReview(arena, base, removed, edited, .{});
+    // The change to b must survive either decision about a.
+    try testing.expectEqual(@as(usize, 1), result.plan.unresolvedCount());
+    try resolve(arena, &result.plan, 0, .remove);
+    try testing.expectEqualStrings(prefix ++ "{m_Keys: [b], m_Values: [4]}\n", try finish(arena, &result.plan));
+    try resolve(arena, &result.plan, 0, .{ .take = .theirs });
+    try testing.expectEqualStrings(edited, try finish(arena, &result.plan));
+}
+
+test "blank Unity fields merge as scalars without consuming the next field or a comment" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!114 &1\nMonoBehaviour:\n  m_Name:";
+    const base = head ++ " \n  independent: 0\n";
+    const renamed = head ++ " Named\n  independent: 0\n";
+    const edited = head ++ " \n  independent: 2\n";
+    const expected = head ++ " Named\n  independent: 2\n";
+    const named = try build(arena, base, edited, renamed);
+    try testing.expectEqualStrings(expected, try finish(arena, &named.plan));
+    const cleared = try build(arena, renamed, expected, base);
+    try testing.expectEqualStrings(edited, try finish(arena, &cleared.plan));
+
+    // With an empty token the only space also separates the comment from the key.
+    const comment = " # keep\n";
+    var manual = try build(arena, head ++ " Old" ++ comment, head ++ comment, head ++ " New" ++ comment);
+    try resolve(arena, &manual.plan, 0, .{ .custom = "Chosen" });
+    try testing.expectEqualStrings(head ++ " Chosen" ++ comment, try finish(arena, &manual.plan));
+}
+
+test "disjoint component moves retain both order constraints in either direction" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n";
+    const a = "  - component: {fileID: 3}\n";
+    const b = "  - component: {fileID: 4}\n";
+    const c = "  - component: {fileID: 5}\n";
+    const d = "  - component: {fileID: 6}\n";
+    const components = "--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n" ++
+        "--- !u!114 &3\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n" ++
+        "--- !u!114 &4\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n" ++
+        "--- !u!114 &5\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n" ++
+        "--- !u!114 &6\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n";
+    const base = header ++ a ++ b ++ c ++ d ++ components;
+    const first = header ++ b ++ a ++ c ++ d ++ components;
+    const last = header ++ a ++ b ++ d ++ c ++ components;
+    // Neither original sequence is the merged order, even though both are valid YAML.
+    const expected = header ++ b ++ a ++ d ++ c ++ components;
+    const forward = try build(arena, base, first, last);
+    try testing.expectEqualStrings(expected, forward.partial);
+    try testing.expectEqualStrings(expected, try finishForPath(arena, &forward.plan, "Actor.prefab"));
+    const reverse = try buildForReview(arena, base, last, first, .{});
+    try testing.expectEqualStrings(expected, try finish(arena, &reverse.plan));
+}
+
+test "a scalar at EOF preserves the selected line without joining the next document" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n";
+    const base = header ++ "  label: Old # label\n";
+    const changed = header ++ "  label: # label";
+    const added = "--- !u!114 &2\nMonoBehaviour:\n  score: 5\n";
+    // Replaying the single edit must reproduce its missing final newline.
+    try testing.expectEqualStrings(changed, (try build(arena, base, base, changed)).partial);
+    const result = try build(arena, base, base ++ added, changed);
+    try testing.expectEqualStrings(changed ++ "\n" ++ added, try finish(arena, &result.plan));
+}
+
+test "a shared dictionary insertion cannot silently move across its anchor" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  items: ";
+    const base = prefix ++ "[{key: a, value: 1}]\n";
+    const appended = prefix ++ "[{key: a, value: 1}, {key: x, value: 1}]\n";
+    const prepended = prefix ++ "[{key: x, value: 1}, {key: a, value: 1}]\n";
+    // Neither keeping the first branch nor concatenating both arrays is safe.
+    var result = try build(arena, base, appended, prepended);
+    try testing.expectEqual(@as(usize, 1), result.plan.unresolvedCount());
+    try testing.expectError(error.InvalidResolution, combinedCollectionValue(arena, &result.plan, 0, .ours_first));
+    try resolve(arena, &result.plan, 0, .{ .take = .theirs });
+    try testing.expectEqualStrings(prepended, try finish(arena, &result.plan));
+}
+
+test "conflicting inline comments stay with the chosen scalar in either direction" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  label: ";
+    const base = prefix ++ "'label #0'\n";
+    const edited = prefix ++ "'label #1' # revised\n";
+    const annotated = prefix ++ "'label #0' # note\n";
+    // A comment-only edit still competes with a different comment on the new value.
+    var result = try build(arena, base, annotated, edited);
+    try testing.expectEqual(@as(usize, 1), result.plan.unresolvedCount());
+    try resolve(arena, &result.plan, 0, .{ .take = .theirs });
+    try testing.expectEqualStrings(edited, try finish(arena, &result.plan));
+    var reverse = try buildForReview(arena, base, edited, annotated, .{});
+    try testing.expectEqual(@as(usize, 1), reverse.plan.unresolvedCount());
+    try resolve(arena, &reverse.plan, 0, .{ .take = .theirs });
+    try testing.expectEqualStrings(annotated, try finish(arena, &reverse.plan));
 }

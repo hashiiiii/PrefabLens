@@ -1109,7 +1109,9 @@ test "merge TUI: reparent cycle take theirs is applicable" {
     try state.handle(.choose_theirs);
     try state.handle(.apply_result);
     try testing.expectEqualStrings("", state.status);
-    try testing.expectEqualStrings(fixture.plan.theirs.bytes, try core.merge.finish(arena, &fixture.plan));
+    // Selection is reversible; Complete must still identify the cycle.
+    const diagnostic = (try core.merge.diagnoseResult(arena, &fixture.plan, "Cycle.prefab")).?;
+    try testing.expect(std.mem.indexOf(u8, diagnostic.message, "cycle") != null);
 }
 
 test "merge TUI: prefab override raw edit keeps the displayed modification YAML" {
@@ -3008,15 +3010,7 @@ pub const View = struct {
 
     fn complete(self: *View, ctx: *vxfw.EventContext) !void {
         if (!self.state.canComplete()) return ctx.consumeEvent();
-        const bytes = core.merge.finish(self.state.allocator, self.state.plan) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                self.state.status = "Result could not be composed. Review the edited values and atomic choices.";
-                self.focus_area = .tree;
-                return ctx.consumeAndRedraw();
-            },
-        };
-        if (try core.merge.validation.diagnose(self.state.allocator, bytes, self.path)) |diagnostic| {
+        if (try core.merge.diagnoseResult(self.state.allocator, self.state.plan, self.path)) |diagnostic| {
             const message = try diagnostic.text(self.state.allocator);
             if (diagnostic.file_id) |id| for (self.state.conflict_indices, 0..) |operation_index, index| {
                 if (self.state.plan.operations[operation_index].identity.document.file_id == id) {

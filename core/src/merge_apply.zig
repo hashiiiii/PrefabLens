@@ -5,10 +5,17 @@ const model = @import("model.zig");
 const parser = @import("parser.zig");
 const source = @import("source.zig");
 const merge_yaml = @import("merge_yaml.zig");
+const merge_validate = @import("merge_validate.zig");
 
 const testing = std.testing;
 
-const Field = struct { document: merge_model.DocumentId, path: []const u8, expected: ?*const model.Node = null };
+const ItemEdit = struct { root: *const model.Node, path: []const u8, expected: ?*const model.Node };
+const Field = struct {
+    document: merge_model.DocumentId,
+    path: []const u8,
+    expected: ?*const model.Node = null,
+    item_edits: []const ItemEdit = &.{},
+};
 
 pub const Patch = struct {
     span: source.Span,
@@ -21,6 +28,9 @@ pub const Patch = struct {
         replace_field: Field,
         remove_field: Field,
         insert_document,
+        replace_document,
+        remove_document: i64,
+        header: *const model.Document,
     } = .none,
     line_ending: ?[]const u8 = null,
 };
@@ -65,8 +75,14 @@ pub fn applyPatches(
         }
         try output.appendSlice(arena, patch.replacement);
         cursor = patch.span.end;
-        if (patch.line_ending) |ending| {
-            if (cursor < original.len and !std.mem.endsWith(u8, patch.replacement, "\n")) try output.appendSlice(arena, ending);
+        if (cursor < original.len and patch.replacement.len != 0 and !std.mem.endsWith(u8, patch.replacement, "\n")) {
+            if (patch.line_ending) |ending| {
+                try output.appendSlice(arena, ending);
+            } else if (cursor > patch.span.start and original[cursor - 1] == '\n') {
+                // Replacing the last line of one input can consume a separator
+                // that still protects a sibling or another document in Ours.
+                try output.appendSlice(arena, trailingLineEnding(patch.span.bytes(original)).?);
+            }
         }
     }
     try output.appendSlice(arena, original[cursor..]);
@@ -83,30 +99,97 @@ pub fn applyResolved(
 }
 
 // A preview may have pending choices. The result for a destination path may not.
-pub fn applyValidated(arena: std.mem.Allocator, plan: *const merge_model.MergePlan, path: ?[]const u8) merge_model.Error![]const u8 {
+pub fn applyValidated(arena: std.mem.Allocator, plan: *const merge_model.MergePlan, path: ?[]const u8, diagnostic: ?*merge_validate.Diagnostic) merge_model.Error![]const u8 {
     const patches = try resolvedPatches(arena, plan, path != null);
     const output = try applyPatches(arena, plan.ours.bytes, patches);
     const parsed = try parser.parseSpanned(arena, output);
-    try @import("merge_validate.zig").validateParsed(arena, parsed, path orelse "");
-    // Replaying Theirs alone cannot catch a misplaced or overwritten value
-    // when several edits share an offset in Ours. Check the actual result.
-    for (patches) |patch| {
-        const field = switch (patch.change) {
-            .insert_field, .remove_field, .replace_field => |field| field,
-            else => continue,
-        };
-        const owner = findDocument(parsed, field.document) orelse return error.InvalidMerge;
-        const parent = try fieldParent(owner.body, field.path);
-        const actual = parent.get(fieldName(field.path));
-        if (patch.change == .remove_field) {
-            if (actual != null) return error.InvalidMerge;
-        } else {
-            const value = actual orelse return error.InvalidMerge;
-            if (field.expected) |expected| if (!model.Node.eql(value, expected)) return error.InvalidMerge;
-        }
-    }
+    try merge_validate.checkParsed(arena, parsed, path orelse "", diagnostic);
+    if (diagnostic) |d| d.* = .{ .message = "The output does not match the selected changes." };
+    try Projection.verify(arena, plan.ours, patches, parsed);
     return output;
 }
+
+// The YAML parser and Unity validation cannot tell whether valid data went
+// missing. Compare the complete result with Ours plus the selected edits,
+// independently of byte offsets, indentation, and mapping order.
+const Projection = struct {
+    const Fields = std.StringHashMapUnmanaged(*const model.Node);
+    documents: std.AutoHashMapUnmanaged(i64, model.Document) = .empty,
+    changed: std.AutoHashMapUnmanaged(*const model.Node, Fields) = .empty,
+
+    fn edit(self: *Projection, arena: std.mem.Allocator, root: *const model.Node, path: []const u8, value: ?*const model.Node) merge_model.Error!void {
+        const parent = try fieldParent(root, path);
+        if (parent.* != .map) return error.InvalidMerge;
+        const fields = try self.changed.getOrPut(arena, parent);
+        if (!fields.found_existing) {
+            fields.value_ptr.* = .empty;
+            for (parent.map) |entry| try fields.value_ptr.put(arena, entry.key, entry.value);
+        }
+        const name = fieldName(path);
+        if (value) |expected| {
+            try fields.value_ptr.put(arena, name, expected);
+        } else if (!fields.value_ptr.remove(name)) return error.InvalidMerge;
+    }
+
+    fn matches(self: *const Projection, expected: *const model.Node, actual: *const model.Node) bool {
+        if (std.meta.activeTag(expected.*) != std.meta.activeTag(actual.*)) return false;
+        switch (expected.*) {
+            .scalar, .ref => return model.Node.eql(expected, actual),
+            .seq => |items| {
+                if (items.len != actual.seq.len) return false;
+                for (items, actual.seq) |item, other| if (!self.matches(item, other)) return false;
+            },
+            .map => |entries| {
+                if (self.changed.get(expected)) |fields| {
+                    if (fields.count() != actual.map.len) return false;
+                    for (actual.map) |entry| if (!self.matches(fields.get(entry.key) orelse return false, entry.value)) return false;
+                } else {
+                    if (entries.len != actual.map.len) return false;
+                    for (entries, actual.map) |entry, other| {
+                        const value = if (std.mem.eql(u8, entry.key, other.key)) other.value else actual.get(entry.key) orelse return false;
+                        if (!self.matches(entry.value, value)) return false;
+                    }
+                }
+            },
+        }
+        return true;
+    }
+
+    fn verify(arena: std.mem.Allocator, original: source.ParsedFile, patches: []const Patch, parsed: source.ParsedFile) merge_model.Error!void {
+        var result: Projection = .{};
+        for (original.documents) |doc| try result.documents.put(arena, doc.file_id, doc);
+        for (patches) |patch| switch (patch.change) {
+            .none => {},
+            .remove_document => |id| if (!result.documents.remove(id)) return error.InvalidMerge,
+            .insert_document, .replace_document => {
+                // A single insertion can carry both a GameObject and its Transform.
+                const selected = try parser.parseSpanned(arena, patch.replacement);
+                if (selected.diagnostics.len != 0 or selected.documents.len == 0) return error.InvalidMerge;
+                for (selected.documents) |doc| {
+                    const slot = try result.documents.getOrPut(arena, doc.file_id);
+                    if (slot.found_existing != (patch.change == .replace_document)) return error.InvalidMerge;
+                    slot.value_ptr.* = doc;
+                }
+            },
+            .header => |header| {
+                const doc = result.documents.getPtr(header.file_id) orelse return error.InvalidMerge;
+                doc.stripped = header.stripped;
+            },
+            .insert_field, .replace_field, .remove_field => |field| {
+                const doc = result.documents.get(field.document.file_id) orelse return error.InvalidMerge;
+                if (doc.class_id != field.document.class_id or (field.expected == null) != (patch.change == .remove_field)) return error.InvalidMerge;
+                try result.edit(arena, doc.body, field.path, field.expected);
+                for (field.item_edits) |item| try result.edit(arena, item.root, item.path, item.expected);
+            },
+        };
+        if (result.documents.count() != parsed.documents.len) return error.InvalidMerge;
+        for (parsed.documents) |doc| {
+            const expected = result.documents.get(doc.file_id) orelse return error.InvalidMerge;
+            if (doc.class_id != expected.class_id or doc.stripped != expected.stripped or
+                !std.mem.eql(u8, doc.type_name, expected.type_name) or !result.matches(expected.body, doc.body)) return error.InvalidMerge;
+        }
+    }
+};
 
 fn resolvedPatches(
     arena: std.mem.Allocator,
@@ -157,7 +240,7 @@ fn resolvedPatches(
             }
         }
         if (try @import("merge_binding.zig").replacement(arena, plan, collection, require_all)) |replacement| {
-            const field = Field{ .document = collection.identity.document, .path = collection.identity.property_path };
+            const field = Field{ .document = collection.identity.document, .path = collection.identity.property_path, .expected = replacement.expected };
             try patches.append(arena, .{
                 .span = replacement.span,
                 .replacement = replacement.bytes,
@@ -165,10 +248,10 @@ fn resolvedPatches(
                 .order = @import("merge_binding.zig").patchOrder(plan, collection),
                 .change = if (collection.original == null)
                     .{ .insert_field = field }
-                else if (replacement.bytes.len == 0)
+                else if (replacement.expected == null)
                     .{ .remove_field = field }
                 else
-                    .none,
+                    .{ .replace_field = field },
                 .line_ending = if (collection.original == null) plan.ours.lineEndingAt(replacement.span.start) else null,
             });
         }
@@ -258,6 +341,21 @@ fn atomicIsReady(
     return ready;
 }
 
+fn useSourceEntry(plan: *const merge_model.MergePlan, operation: *const merge_model.Operation, ours: *const model.Node) bool {
+    const selected = selectedValue(operation) orelse return false;
+    // A computed order belongs to no source entry, even when its bytes happen
+    // to match one of the original sequences.
+    if (selected.value.span == null) return false;
+    if (ours.* == .map or ours.* == .seq) return true;
+    if (!std.mem.eql(u8, plan.ours.entryComment(ours), plan.file(selected.side).entryComment(selected.value.node))) return true;
+    // An unchanged line can be taken verbatim, including its EOF and comments.
+    // If Ours edited the surrounding text, replace only the value token.
+    const base = operation.values.base orelse return false;
+    const original = plan.base.completeEntrySpan(base.node orelse return false) orelse return false;
+    const current = plan.ours.completeEntrySpan(ours) orelse return false;
+    return std.mem.eql(u8, original.bytes(plan.base.bytes), current.bytes(plan.ours.bytes));
+}
+
 fn appendPatch(
     arena: std.mem.Allocator,
     patches: *std.ArrayList(Patch),
@@ -289,19 +387,16 @@ fn appendPatch(
     const replacement = switch (operation.resolution) {
         .unresolved, .remove => return error.InvalidResolution,
         .take => |side| (operation.values.get(side) orelse return error.InvalidResolution).bytes,
-        .custom => |input| blk: {
-            _ = try parseCustomValue(arena, input);
-            break :blk input;
-        },
+        .custom => |input| input,
     };
     const field = Field{
         .document = operation.identity.document,
         .path = operation.property_path,
-        .expected = if (operation.resolution == .take) operation.values.get(operation.resolution.take).?.node else null,
+        .expected = if (operation.resolution == .take) operation.values.get(operation.resolution.take).?.node else try customNode(arena, replacement),
     };
     if (operation.values.ours) |ours| {
         if (ours.node) |ours_node| {
-            if (ours_node.* == .map or ours_node.* == .seq) {
+            if (useSourceEntry(plan, operation, ours_node)) {
                 const selected = selectedValue(operation) orelse return error.InvalidResolution;
                 const selected_node = selected.value.node orelse return error.InvalidMerge;
                 const selected_file = plan.file(selected.side);
@@ -324,8 +419,10 @@ fn appendPatch(
         if (std.mem.eql(u8, span.bytes(plan.ours.bytes), replacement)) return;
         return patches.append(arena, .{
             .span = span,
-            .replacement = replacement,
-            .change = if (field.expected != null and operation.kind == .field) .{ .replace_field = field } else .none,
+            .replacement = try plan.ours.tokenReplacement(arena, span, replacement),
+            .change = if (field.expected != null) .{ .replace_field = field } else .{
+                .header = findDocument(plan.file(operation.resolution.take), field.document) orelse return error.InvalidMerge,
+            },
             .atomic_id = operation.atomic_id,
             .order = operation.id,
         });
@@ -419,7 +516,7 @@ fn appendComposedHierarchySequencePatch(
         .remove, .custom => return error.InvalidResolution,
     };
     var order: std.ArrayList(i64) = .empty;
-    try order.appendSlice(arena, try hierarchyOrder(arena, selected_order.value.bytes));
+    try order.appendSlice(arena, try hierarchyOrder(arena, selected_order.value));
     var choices: std.ArrayList(SequenceChoice) = .empty;
     for (plan.operations) |*operation| {
         if (operation.kind != .sequence_membership or
@@ -440,7 +537,7 @@ fn appendComposedHierarchySequencePatch(
 
     const destination_indent = merge_yaml.sequenceIndent(plan.ours, ours_sequence) orelse
         (merge_yaml.sequenceFieldIndent(plan.ours, ours_sequence) orelse return error.UnsupportedStructure);
-    const merged_bytes = try renderHierarchySequence(
+    const merged = try renderHierarchySequence(
         arena,
         plan,
         order_operation,
@@ -449,22 +546,7 @@ fn appendComposedHierarchySequencePatch(
         choices.items,
         destination_indent,
     );
-    const replacement = try merge_yaml.sequenceReplacement(arena, plan.ours, ours_sequence, merged_bytes);
-    var ours_value = order_operation.values.ours orelse return error.UnsupportedStructure;
-    if (order.items.len == 0 and ours_sequence.seq.len != 0) {
-        const entry = plan.ours.entry_spans.get(ours_sequence) orelse return error.UnsupportedStructure;
-        const span = plan.ours.node_spans.get(ours_sequence) orelse return error.UnsupportedStructure;
-        ours_value.span = .{ .start = entry.value.start, .end = span.end };
-        ours_value.bytes = ours_value.span.?.bytes(plan.ours.bytes);
-    }
-    const patch_span = ours_value.span orelse return error.UnsupportedStructure;
-    if (std.mem.eql(u8, patch_span.bytes(plan.ours.bytes), replacement)) return;
-    try patches.append(arena, .{
-        .span = patch_span,
-        .replacement = replacement,
-        .atomic_id = order_operation.atomic_id,
-        .order = order_operation.id,
-    });
+    try merged.appendPatch(arena, patches, plan.ours, ours_sequence, order_operation);
 }
 
 fn effectiveHierarchyChoice(
@@ -486,22 +568,8 @@ fn effectiveHierarchyChoice(
     };
 }
 
-fn hierarchyOrder(arena: std.mem.Allocator, bytes: []const u8) merge_model.Error![]const i64 {
-    var wrapped: std.ArrayList(u8) = .empty;
-    try wrapped.appendSlice(arena, "--- !u!4 &1\nTransform:\n  m_Children:");
-    const trimmed = std.mem.trimStart(u8, bytes, " ");
-    if (std.mem.startsWith(u8, trimmed, "[")) {
-        try wrapped.appendSlice(arena, " ");
-        try wrapped.appendSlice(arena, trimmed);
-        if (!std.mem.endsWith(u8, trimmed, "\n")) try wrapped.appendSlice(arena, "\n");
-    } else {
-        try wrapped.appendSlice(arena, "\n");
-        try wrapped.appendSlice(arena, bytes);
-    }
-    const parsed = try parser.parseSpanned(arena, wrapped.items);
-    if (parsed.diagnostics.len != 0 or parsed.documents.len != 1) return error.UnsupportedStructure;
-    const sequence = model.findValue(parsed.documents[0].body.map, "m_Children") orelse
-        return error.UnsupportedStructure;
+fn hierarchyOrder(arena: std.mem.Allocator, value: merge_model.SideValue) merge_model.Error![]const i64 {
+    const sequence = value.node orelse return error.InvalidMerge;
     if (sequence.* != .seq) return error.UnsupportedStructure;
     var result: std.ArrayList(i64) = .empty;
     for (sequence.seq) |item| {
@@ -544,14 +612,16 @@ fn renderHierarchySequence(
     order: []const i64,
     choices: []const SequenceChoice,
     destination_indent: usize,
-) merge_model.Error![]const u8 {
-    var output: std.ArrayList(u8) = .empty;
+) merge_model.Error!Sequence {
+    var result: Sequence = .{};
+    const output = &result.bytes;
     for (order) |file_id| {
         const selected = hierarchyItem(plan, operation, choices, file_id) orelse
             return error.UnsupportedStructure;
+        try result.add(arena, selected, plan.ours);
         if (selected.side == .ours) {
             try output.appendSlice(arena, selected.value.bytes);
-            try appendOursHierarchyGap(arena, &output, plan.ours, ours_sequence, file_id);
+            try appendOursHierarchyGap(arena, output, plan.ours, ours_sequence, file_id);
         } else {
             try output.appendSlice(arena, try merge_yaml.reindentSequenceItem(
                 arena,
@@ -561,7 +631,7 @@ fn renderHierarchySequence(
             ));
         }
     }
-    return output.toOwnedSlice(arena);
+    return result;
 }
 
 fn hierarchyItem(
@@ -614,6 +684,39 @@ fn appendOursHierarchyGap(
     try output.appendSlice(arena, file.bytes[current_span.end..next_span.start]);
 }
 
+const Sequence = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    items: std.ArrayList(*model.Node) = .empty,
+    edits: std.ArrayList(ItemEdit) = .empty,
+
+    fn add(self: *Sequence, arena: std.mem.Allocator, selected: SelectedValue, file: source.ParsedFile) merge_model.Error!void {
+        if (self.bytes.items.len != 0 and self.bytes.items[self.bytes.items.len - 1] != '\n') {
+            try self.bytes.appendSlice(arena, file.lineEndingAt(file.bytes.len));
+        }
+        try self.items.append(arena, @constCast(selected.value.node orelse return error.InvalidMerge));
+    }
+
+    fn appendPatch(self: Sequence, arena: std.mem.Allocator, patches: *std.ArrayList(Patch), file: source.ParsedFile, original: *const model.Node, operation: *const merge_model.Operation) merge_model.Error!void {
+        const replacement = try merge_yaml.sequenceReplacement(arena, file, original, self.bytes.items);
+        const ours = operation.values.ours orelse return error.UnsupportedStructure;
+        var span = ours.span orelse return error.UnsupportedStructure;
+        if (self.items.items.len == 0 and original.seq.len != 0) {
+            const entry = file.entry_spans.get(original) orelse return error.UnsupportedStructure;
+            span.start = entry.value.start;
+        }
+        const expected = try arena.create(model.Node);
+        expected.* = .{ .seq = self.items.items };
+        if (std.mem.eql(u8, span.bytes(file.bytes), replacement) and self.edits.items.len == 0 and model.Node.eql(expected, original)) return;
+        try patches.append(arena, .{
+            .span = span,
+            .replacement = replacement,
+            .atomic_id = operation.atomic_id,
+            .order = operation.id,
+            .change = .{ .replace_field = .{ .document = operation.identity.document, .path = operation.property_path, .expected = expected, .item_edits = self.edits.items } },
+        });
+    }
+};
+
 const SequenceChoice = struct {
     file_id: i64,
     selected: ?SelectedValue,
@@ -649,7 +752,7 @@ fn appendComposedPrefabSequencePatch(
         .remove, .custom => return error.InvalidResolution,
     };
     var order: std.ArrayList([]const u8) = .empty;
-    try order.appendSlice(arena, try prefabOrder(arena, selected_order.value.bytes, kind));
+    try order.appendSlice(arena, try prefabOrder(arena, selected_order.value, kind));
     var choices: std.ArrayList(PrefabChoice) = .empty;
     for (plan.operations) |*operation| {
         if (operation.kind != .prefab_override or
@@ -677,7 +780,7 @@ fn appendComposedPrefabSequencePatch(
 
     const destination_indent = merge_yaml.sequenceIndent(plan.ours, ours_sequence) orelse
         (merge_yaml.sequenceFieldIndent(plan.ours, ours_sequence) orelse return error.UnsupportedStructure);
-    const merged_bytes = try renderPrefabSequence(
+    const merged = try renderPrefabSequence(
         arena,
         plan,
         order_operation,
@@ -687,29 +790,7 @@ fn appendComposedPrefabSequencePatch(
         destination_indent,
         kind,
     );
-    const replacement = try merge_yaml.sequenceReplacement(
-        arena,
-        plan.ours,
-        ours_sequence,
-        merged_bytes,
-    );
-    var ours_value = order_operation.values.ours orelse return error.UnsupportedStructure;
-    if (order.items.len == 0 and ours_sequence.seq.len != 0) {
-        const entry = plan.ours.entry_spans.get(ours_sequence) orelse
-            return error.UnsupportedStructure;
-        const span = plan.ours.node_spans.get(ours_sequence) orelse
-            return error.UnsupportedStructure;
-        ours_value.span = .{ .start = entry.value.start, .end = span.end };
-        ours_value.bytes = ours_value.span.?.bytes(plan.ours.bytes);
-    }
-    const patch_span = ours_value.span orelse return error.UnsupportedStructure;
-    if (std.mem.eql(u8, patch_span.bytes(plan.ours.bytes), replacement)) return;
-    try patches.append(arena, .{
-        .span = patch_span,
-        .replacement = replacement,
-        .atomic_id = order_operation.atomic_id,
-        .order = order_operation.id,
-    });
+    try merged.appendPatch(arena, patches, plan.ours, ours_sequence, order_operation);
 }
 
 fn effectivePrefabChoice(operation: *const merge_model.Operation) merge_model.Error!?SelectedValue {
@@ -724,31 +805,8 @@ fn effectivePrefabChoice(operation: *const merge_model.Operation) merge_model.Er
     };
 }
 
-fn prefabOrder(
-    arena: std.mem.Allocator,
-    bytes: []const u8,
-    kind: merge_identity.SequenceKind,
-) merge_model.Error![]const []const u8 {
-    var wrapped: std.ArrayList(u8) = .empty;
-    try wrapped.appendSlice(arena, "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    ");
-    try wrapped.appendSlice(arena, prefabField(kind));
-    try wrapped.append(arena, ':');
-    const trimmed = std.mem.trimStart(u8, bytes, " ");
-    if (std.mem.startsWith(u8, trimmed, "[")) {
-        try wrapped.append(arena, ' ');
-        try wrapped.appendSlice(arena, trimmed);
-        if (!std.mem.endsWith(u8, trimmed, "\n")) try wrapped.append(arena, '\n');
-    } else {
-        try wrapped.append(arena, '\n');
-        try wrapped.appendSlice(arena, bytes);
-    }
-    const parsed = try parser.parseSpanned(arena, wrapped.items);
-    if (parsed.diagnostics.len != 0 or parsed.documents.len != 1) return error.UnsupportedStructure;
-    const modification = model.findValue(parsed.documents[0].body.map, "m_Modification") orelse
-        return error.UnsupportedStructure;
-    if (modification.* != .map) return error.UnsupportedStructure;
-    const sequence = modification.get(prefabField(kind)) orelse
-        return error.UnsupportedStructure;
+fn prefabOrder(arena: std.mem.Allocator, value: merge_model.SideValue, kind: merge_identity.SequenceKind) merge_model.Error![]const []const u8 {
+    const sequence = value.node orelse return error.InvalidMerge;
     if (sequence.* != .seq) return error.UnsupportedStructure;
     var result: std.ArrayList([]const u8) = .empty;
     for (sequence.seq) |item| {
@@ -757,17 +815,6 @@ fn prefabOrder(
         try result.append(arena, id);
     }
     return result.toOwnedSlice(arena);
-}
-
-fn prefabField(kind: merge_identity.SequenceKind) []const u8 {
-    return switch (kind) {
-        .prefab_properties => "m_Modifications",
-        .prefab_added_components => "m_AddedComponents",
-        .prefab_removed_components => "m_RemovedComponents",
-        .prefab_added_game_objects => "m_AddedGameObjects",
-        .prefab_removed_game_objects => "m_RemovedGameObjects",
-        .components, .children => unreachable,
-    };
 }
 
 fn prefabOperationId(
@@ -854,15 +901,17 @@ fn renderPrefabSequence(
     choices: []const PrefabChoice,
     destination_indent: usize,
     kind: merge_identity.SequenceKind,
-) merge_model.Error![]const u8 {
-    var output: std.ArrayList(u8) = .empty;
+) merge_model.Error!Sequence {
+    var result: Sequence = .{};
+    const output = &result.bytes;
     for (order) |id| {
         const selected = try prefabItem(arena, plan, operation, choices, id, kind) orelse
             return error.UnsupportedStructure;
+        try result.add(arena, selected, plan.ours);
         if (selected.side == .ours) {
             try output.appendSlice(
                 arena,
-                try applyPrefabItemFields(arena, plan, operation, id, selected),
+                try applyPrefabItemFields(arena, plan, operation, id, selected, &result.edits),
             );
         } else {
             if (hasPrefabItemFields(plan, operation, id)) return error.UnsupportedStructure;
@@ -875,9 +924,9 @@ fn renderPrefabSequence(
                 ),
             ));
         }
-        try appendOursPrefabGap(arena, &output, plan.ours, ours_sequence, id, kind);
+        try appendOursPrefabGap(arena, output, plan.ours, ours_sequence, id, kind);
     }
-    return output.toOwnedSlice(arena);
+    return result;
 }
 
 fn hasPrefabItemFields(
@@ -902,6 +951,7 @@ fn applyPrefabItemFields(
     order_operation: *const merge_model.Operation,
     item_id: []const u8,
     selected_item: SelectedValue,
+    edits: *std.ArrayList(ItemEdit),
 ) merge_model.Error![]const u8 {
     const item_span = selected_item.value.span orelse return error.UnsupportedStructure;
     var patches: std.ArrayList(Patch) = .empty;
@@ -912,7 +962,7 @@ fn applyPrefabItemFields(
             !std.meta.eql(field.identity.document, order_operation.identity.document) or
             !std.mem.eql(u8, field.property_path, order_operation.property_path) or
             !std.mem.eql(u8, field.item_id.?, item_id)) continue;
-        try appendPrefabItemFieldPatch(arena, &patches, plan, field, item_span);
+        try appendPrefabItemFieldPatch(arena, &patches, plan, field, item_span, selected_item.value.node orelse return error.InvalidMerge, edits);
     }
     return applyPatches(arena, selected_item.value.bytes, patches.items);
 }
@@ -923,6 +973,8 @@ fn appendPrefabItemFieldPatch(
     plan: *const merge_model.MergePlan,
     operation: *const merge_model.Operation,
     item_span: source.Span,
+    root: *const model.Node,
+    edits: *std.ArrayList(ItemEdit),
 ) merge_model.Error!void {
     const selected = switch (operation.resolution) {
         .unresolved => if (operation.values.base) |value|
@@ -936,9 +988,12 @@ fn appendPrefabItemFieldPatch(
             null,
         .custom => null,
     };
+    const expected = if (selected) |value| value.value.node else if (operation.resolution == .custom) try customNode(arena, operation.resolution.custom) else null;
+    if (expected == null and operation.values.ours == null) return;
+    try edits.append(arena, .{ .root = root, .path = operation.item_path.?, .expected = expected });
     if (operation.values.ours) |ours| {
         const ours_node = ours.node orelse return error.InvalidMerge;
-        const absolute_span = if (operation.resolution == .remove or
+        const absolute_span = if (expected == null or
             ours_node.* == .map or ours_node.* == .seq)
             plan.ours.completeEntrySpan(ours_node) orelse return error.UnsupportedStructure
         else
@@ -957,7 +1012,8 @@ fn appendPrefabItemFieldPatch(
             .remove => "",
             .custom => |input| input,
         };
-        return appendRelativePatch(arena, patches, operation, item_span, absolute_span, replacement, null);
+        const token = try plan.ours.tokenReplacement(arena, absolute_span, replacement);
+        return appendRelativePatch(arena, patches, operation, item_span, absolute_span, token, null);
     }
 
     const selected_value = selected orelse switch (operation.resolution) {
@@ -1149,7 +1205,7 @@ fn appendComposedComponentSequencePatch(
         .custom => return error.InvalidResolution,
     };
     var order: std.ArrayList(i64) = .empty;
-    try order.appendSlice(arena, try componentOrder(arena, selected_order.value.bytes));
+    try order.appendSlice(arena, try componentOrder(arena, selected_order.value));
     var choices: std.ArrayList(SequenceChoice) = .empty;
     for (plan.operations) |*operation| {
         if (operation.kind != .sequence_membership or
@@ -1170,7 +1226,7 @@ fn appendComposedComponentSequencePatch(
 
     const destination_indent = merge_yaml.sequenceIndent(plan.ours, ours_sequence) orelse
         (merge_yaml.sequenceFieldIndent(plan.ours, ours_sequence) orelse return error.UnsupportedStructure);
-    const merged_bytes = try renderComponentSequence(
+    const merged = try renderComponentSequence(
         arena,
         plan,
         order_operation,
@@ -1179,22 +1235,7 @@ fn appendComposedComponentSequencePatch(
         choices.items,
         destination_indent,
     );
-    const replacement = try merge_yaml.sequenceReplacement(arena, plan.ours, ours_sequence, merged_bytes);
-    var ours_value = order_operation.values.ours orelse return error.UnsupportedStructure;
-    if (order.items.len == 0 and ours_sequence.seq.len != 0) {
-        const entry = plan.ours.entry_spans.get(ours_sequence) orelse return error.UnsupportedStructure;
-        const span = plan.ours.node_spans.get(ours_sequence) orelse return error.UnsupportedStructure;
-        ours_value.span = .{ .start = entry.value.start, .end = span.end };
-        ours_value.bytes = ours_value.span.?.bytes(plan.ours.bytes);
-    }
-    const patch_span = ours_value.span orelse return error.UnsupportedStructure;
-    if (std.mem.eql(u8, patch_span.bytes(plan.ours.bytes), replacement)) return;
-    try patches.append(arena, .{
-        .span = patch_span,
-        .replacement = replacement,
-        .atomic_id = order_operation.atomic_id,
-        .order = order_operation.id,
-    });
+    try merged.appendPatch(arena, patches, plan.ours, ours_sequence, order_operation);
 }
 
 fn effectiveComponentChoice(operation: *const merge_model.Operation) merge_model.Error!?SelectedValue {
@@ -1209,22 +1250,8 @@ fn effectiveComponentChoice(operation: *const merge_model.Operation) merge_model
     };
 }
 
-fn componentOrder(arena: std.mem.Allocator, bytes: []const u8) merge_model.Error![]const i64 {
-    var wrapped: std.ArrayList(u8) = .empty;
-    try wrapped.appendSlice(arena, "--- !u!1 &1\nGameObject:\n  m_Component:");
-    const trimmed = std.mem.trimStart(u8, bytes, " ");
-    if (std.mem.startsWith(u8, trimmed, "[")) {
-        try wrapped.appendSlice(arena, " ");
-        try wrapped.appendSlice(arena, trimmed);
-        if (!std.mem.endsWith(u8, trimmed, "\n")) try wrapped.appendSlice(arena, "\n");
-    } else {
-        try wrapped.appendSlice(arena, "\n");
-        try wrapped.appendSlice(arena, bytes);
-    }
-    const parsed = try parser.parseSpanned(arena, wrapped.items);
-    if (parsed.diagnostics.len != 0 or parsed.documents.len != 1) return error.UnsupportedStructure;
-    const sequence = model.findValue(parsed.documents[0].body.map, "m_Component") orelse
-        return error.UnsupportedStructure;
+fn componentOrder(arena: std.mem.Allocator, value: merge_model.SideValue) merge_model.Error![]const i64 {
+    const sequence = value.node orelse return error.InvalidMerge;
     if (sequence.* != .seq) return error.UnsupportedStructure;
     var result: std.ArrayList(i64) = .empty;
     for (sequence.seq) |item| {
@@ -1285,14 +1312,16 @@ fn renderComponentSequence(
     order: []const i64,
     choices: []const SequenceChoice,
     destination_indent: usize,
-) merge_model.Error![]const u8 {
-    var output: std.ArrayList(u8) = .empty;
+) merge_model.Error!Sequence {
+    var result: Sequence = .{};
+    const output = &result.bytes;
     for (order) |file_id| {
         const selected = componentItem(plan, operation, choices, file_id) orelse
             return error.UnsupportedStructure;
+        try result.add(arena, selected, plan.ours);
         if (selected.side == .ours) {
             try output.appendSlice(arena, selected.value.bytes);
-            try appendOursComponentGap(arena, &output, plan.ours, ours_sequence, file_id);
+            try appendOursComponentGap(arena, output, plan.ours, ours_sequence, file_id);
         } else {
             try output.appendSlice(arena, try merge_yaml.reindentSequenceItem(
                 arena,
@@ -1302,7 +1331,7 @@ fn renderComponentSequence(
             ));
         }
     }
-    return output.toOwnedSlice(arena);
+    return result;
 }
 
 fn componentItem(
@@ -1404,6 +1433,7 @@ fn appendDocumentPatch(
             .replacement = replacement,
             .atomic_id = operation.atomic_id,
             .order = operation.id,
+            .change = if (replacement.len == 0) .{ .remove_document = operation.identity.document.file_id } else .replace_document,
         });
     }
     const inserted = custom_bytes orelse if (selected) |value| value.bytes else return;
@@ -1572,7 +1602,7 @@ fn entryWithValue(
     if (value_span.start < entry.whole.start or value_span.end > entry.whole.end) return error.UnsupportedStructure;
     var bytes: std.ArrayList(u8) = .empty;
     try bytes.appendSlice(arena, file.bytes[entry.whole.start..value_span.start]);
-    try bytes.appendSlice(arena, replacement);
+    try bytes.appendSlice(arena, try file.tokenReplacement(arena, value_span, replacement));
     try bytes.appendSlice(arena, file.bytes[value_span.end..entry.whole.end]);
     return bytes.toOwnedSlice(arena);
 }
@@ -1656,6 +1686,16 @@ fn atomicByIdConst(
 
 pub fn parseCustomValue(arena: std.mem.Allocator, input: []const u8) merge_model.Error!ResolutionValue {
     if (input.len == 0) return .yaml_empty;
+    const value = try customNode(arena, input);
+    return switch (value.*) {
+        .scalar => .{ .scalar = input },
+        .ref => |ref_value| .{ .object_reference = ref_value },
+        else => unreachable,
+    };
+}
+
+fn customNode(arena: std.mem.Allocator, input: []const u8) merge_model.Error!*const model.Node {
+    if (input.len == 0) return &.{ .scalar = "" };
     if (std.mem.indexOfAny(u8, input, "\r\n") != null) return error.InvalidResolution;
     try validateCustomToken(input);
     const wrapper = try std.fmt.allocPrint(
@@ -1667,11 +1707,8 @@ pub fn parseCustomValue(arena: std.mem.Allocator, input: []const u8) merge_model
     if (parsed.diagnostics.len != 0 or parsed.documents.len != 1) return error.InvalidResolution;
     if (parsed.documents[0].body.map.len != 1) return error.InvalidResolution;
     const value = model.findValue(parsed.documents[0].body.map, "value") orelse return error.InvalidResolution;
-    return switch (value.*) {
-        .scalar => .{ .scalar = input },
-        .ref => |ref_value| .{ .object_reference = ref_value },
-        else => error.InvalidResolution,
-    };
+    if (value.* != .scalar and value.* != .ref) return error.InvalidResolution;
+    return value;
 }
 
 fn validateCustomToken(input: []const u8) merge_model.Error!void {
@@ -1946,4 +1983,22 @@ test "merge apply: field insertions stay in their document at a shared boundary"
             try testing.expectEqualStrings(expected, try merge.finish(arena, &built.plan));
         }
     }
+}
+
+test "a valid Unity document with a missing unrelated field cannot satisfy the selected edits" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const head = "--- !u!114 &1\nMonoBehaviour:\n  bounds: ";
+    const base = head ++ "{x: 0, y: 0} # old\n";
+    const added = "  extra: 9\n";
+    const changed = head ++ "{x: 1, y: 0} # new";
+    const result = try @import("merge.zig").build(arena, base, base ++ added, changed);
+    const patches = try resolvedPatches(arena, &result.plan, true);
+    // Both outputs have the requested bounds and pass the Unity reference checks.
+    // Only the second preserves the independent insertion in Ours.
+    const lost = try parser.parseSpanned(arena, changed ++ added);
+    try merge_validate.validateParsed(arena, lost, "Stats.asset");
+    try testing.expectError(error.InvalidMerge, Projection.verify(arena, result.plan.ours, patches, lost));
+    try Projection.verify(arena, result.plan.ours, patches, try parser.parseSpanned(arena, changed ++ "\n" ++ added));
 }

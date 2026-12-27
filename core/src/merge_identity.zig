@@ -54,6 +54,15 @@ pub fn standaloneScript(document: model.Document) bool {
     return owner.guid == null and owner.file_id == 0;
 }
 
+pub fn managedId(node: *const model.Node) ?i64 {
+    const value = model.Node.asScalar(node.get("rid")) orelse return null;
+    return std.fmt.parseInt(i64, value, 10) catch null;
+}
+
+pub fn isManagedLink(node: *const model.Node) bool {
+    return node.* == .map and node.map.len == 1 and std.mem.eql(u8, node.map[0].key, "rid");
+}
+
 pub fn managedRefIds(document: model.Document) ?*const model.Node {
     const registry = document.body.get("references") orelse return null;
     const version = model.Node.asScalar(registry.get("version")) orelse return null;

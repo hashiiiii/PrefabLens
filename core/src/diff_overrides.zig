@@ -90,10 +90,12 @@ test "diff: duplicate sole-side modifications keep the last value" {
 const Mod = prefab.Modification;
 
 fn collectMods(arena: std.mem.Allocator, doc: *const model.Document) ![]Mod {
-    var mods: std.ArrayList(Mod) = .empty;
+    // Nested instances append the outer modification last. Both the original
+    // and the expanded view must compare the effective value of each property.
+    var mods: std.StringArrayHashMapUnmanaged(Mod) = .empty;
     var iterator = prefab.modifications(doc);
-    while (iterator.next()) |modification| try mods.append(arena, modification);
-    return mods.toOwnedSlice(arena);
+    while (iterator.next()) |modification| try mods.put(arena, try modification.key(arena), modification);
+    return mods.values();
 }
 
 fn nodeEqlOpt(a: ?*const Node, b: ?*const Node) bool {
@@ -191,32 +193,23 @@ const placements = [_]Placement{
     .{ .prefix = "m_LocalScale", .label = "Scale", .comps = &.{ "x", "y", "z" } },
 };
 
-fn findMod(mods: []Mod, path: []const u8) ?Mod {
-    for (mods) |m| if (std.mem.eql(u8, m.property_path, path)) return m;
+fn placementAxis(p: Placement, path: []const u8) ?usize {
+    const suffix = std.mem.cutPrefix(u8, path, p.prefix) orelse return null;
+    const name = std.mem.cutPrefix(u8, suffix, ".") orelse return null;
+    for (p.comps, 0..) |axis, i| if (std.mem.eql(u8, axis, name)) return i;
     return null;
 }
 
 // Full override enumeration for an instance present on only one side (added/removed).
 // Values go on after if added, on before if removed.
 pub fn soleInstanceOverrides(arena: std.mem.Allocator, doc: *const model.Document, status: Status) ![]model.OverrideDiff {
-    return soleOverridesFromMods(arena, doc, try dedupModsLastWins(arena, try collectMods(arena, doc)), status, null);
-}
-
-// Collapse duplicate (target, propertyPath) to one, last-wins (display position is the first occurrence). Real files
-// have no duplicates, but instantiate's push-down appends the outer mod at the tail, so
-// align the degraded view with the same "outer wins" semantics as application.
-fn dedupModsLastWins(arena: std.mem.Allocator, mods: []Mod) ![]Mod {
-    var map: std.StringArrayHashMapUnmanaged(Mod) = .empty;
-    for (mods) |m| try map.put(arena, try m.key(arena), m);
-    var out: std.ArrayList(Mod) = .empty;
-    for (map.values()) |m| try out.append(arena, m);
-    return out.toOwnedSlice(arena);
+    return soleOverridesFromMods(arena, doc, try collectMods(arena, doc), status, null);
 }
 
 // Leftover rows of an expanded instance (for instantiate): drop mods applied to the
 // synthesis, keep only the unapplied ones in the usual degraded view (don't drop silently).
 pub fn leftoverOverrides(arena: std.mem.Allocator, doc: *const model.Document, status: Status, previous: ?*const model.Document, applied: *const std.StringHashMapUnmanaged(void)) ![]model.OverrideDiff {
-    const all = try dedupModsLastWins(arena, try collectMods(arena, doc));
+    const all = try collectMods(arena, doc);
     var kept: std.ArrayList(Mod) = .empty;
     for (all) |m| {
         if (applied.contains(try m.key(arena))) continue;
@@ -232,29 +225,28 @@ fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, m
     var consumed: [placements.len]bool = @splat(false);
     for (placements, 0..) |p, pi| {
         var vals: [4][]const u8 = undefined;
-        var all = true;
-        for (p.comps, 0..) |c, i| {
-            const path = try std.fmt.allocPrint(arena, "{s}.{s}", .{ p.prefix, c });
-            const m = findMod(mods, path) orelse {
-                all = false;
-                break;
-            };
-            const v = Node.asScalar(m.value) orelse {
-                all = false;
-                break;
-            };
-            vals[i] = v;
+        // Deduplication guarantees at most one value per axis on one target.
+        // If several targets contribute, preserve their individual rows.
+        var first: ?Mod = null;
+        var count: usize = 0;
+        for (mods) |m| {
+            const axis = placementAxis(p, m.property_path) orelse continue;
+            if (first == null) first = m;
+            if (!m.sameTarget(first.?)) break;
+            vals[axis] = Node.asScalar(m.effectiveValue()) orelse break;
+            count += 1;
+        } else {
+            if (count != p.comps.len) continue;
+            consumed[pi] = true;
+            const n = try inspector.joinedScalarNode(arena, vals[0..p.comps.len]);
+            try out.append(arena, .{
+                .group = "Transform",
+                .label = p.label,
+                .status = status,
+                .before = if (status == .removed) n else null,
+                .after = if (status == .added) n else null,
+            });
         }
-        if (!all) continue;
-        consumed[pi] = true;
-        const n = try inspector.joinedScalarNode(arena, vals[0..p.comps.len]);
-        try out.append(arena, .{
-            .group = "Transform",
-            .label = p.label,
-            .status = status,
-            .before = if (status == .removed) n else null,
-            .after = if (status == .added) n else null,
-        });
     }
 
     for (mods) |m| {
@@ -267,8 +259,7 @@ fn soleOverridesFromMods(arena: std.mem.Allocator, doc: *const model.Document, m
         )) continue;
         const in_consumed = blk: {
             for (placements, 0..) |p, pi| {
-                if (consumed[pi] and std.mem.startsWith(u8, m.property_path, p.prefix) and
-                    m.property_path.len > p.prefix.len and m.property_path[p.prefix.len] == '.') break :blk true;
+                if (consumed[pi] and placementAxis(p, m.property_path) != null) break :blk true;
             }
             break :blk false;
         };
@@ -342,4 +333,31 @@ fn appendStructuralSummaries(arena: std.mem.Allocator, out: *std.ArrayList(model
             .after = null,
         });
     }
+}
+
+test "diff: placement axes from separate targets cannot form a vector" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // Grouping only by path used to invent a position that belonged to neither target.
+    const docs = try @import("parser.zig").parse(arena,
+        \\--- !u!1001 &1
+        \\PrefabInstance:
+        \\  m_Modification:
+        \\    m_Modifications:
+        \\    - target: {fileID: 7, guid: aaa, type: 3}
+        \\      propertyPath: m_LocalPosition.x
+        \\      value: 1
+        \\    - target: {fileID: 7, guid: bbb, type: 3}
+        \\      propertyPath: m_LocalPosition.y
+        \\      value: 2
+        \\    - target: {fileID: 7, guid: aaa, type: 3}
+        \\      propertyPath: m_LocalPosition.z
+        \\      value: 3
+    );
+    const overrides = try soleInstanceOverrides(arena, &docs[0], .added);
+    try testing.expectEqual(3, overrides.len);
+    try testing.expectEqualStrings("1", overrides[0].after.?.scalar);
+    try testing.expectEqualStrings("2", overrides[1].after.?.scalar);
+    try testing.expectEqualStrings("3", overrides[2].after.?.scalar);
 }

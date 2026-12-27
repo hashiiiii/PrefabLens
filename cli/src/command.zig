@@ -1,12 +1,15 @@
 const std = @import("std");
 const testing = std.testing;
 
+// A single attribute must not expand a conflict into gigabytes of markers.
+pub const MarkerSize = u16;
+
 pub const MergeDriverArgs = struct {
     base: []const u8,
     ours_output: []const u8,
     theirs: []const u8,
     path: []const u8,
-    marker_size: u31 = 7,
+    marker_size: MarkerSize = 7,
     base_label: []const u8 = "base",
     ours_label: []const u8 = "ours",
     theirs_label: []const u8 = "theirs",
@@ -45,7 +48,7 @@ pub fn parse(args: []const []const u8) Error!Command {
     if (std.mem.eql(u8, args[0], "merge-driver")) {
         if (args.len != 5 and args.len != 6 and args.len != 9) return error.InvalidArguments;
         const marker_size = if (args.len >= 6)
-            std.fmt.parseInt(u31, args[5], 10) catch return error.InvalidArguments
+            std.fmt.parseInt(MarkerSize, args[5], 10) catch return error.InvalidArguments
         else
             7;
         if (marker_size == 0) return error.InvalidArguments;
@@ -104,6 +107,7 @@ test "command: merge driver accepts a positive marker size operand" {
     const driver = try parse(&.{ "merge-driver", "base", "ours", "theirs", "path", "11" });
     try testing.expectEqualStrings("ours", driver.merge_driver.ours_output);
     try testing.expectError(error.InvalidArguments, parse(&.{ "merge-driver", "base", "ours", "theirs", "path", "0" }));
+    try testing.expectError(error.InvalidArguments, parse(&.{ "merge-driver", "base", "ours", "theirs", "path", "2147483647" }));
     try testing.expectError(error.InvalidArguments, parse(&.{ "merge-driver", "base", "ours", "theirs", "path", "-1" }));
     try testing.expectError(error.InvalidArguments, parse(&.{ "merge-driver", "base", "ours", "theirs", "path", "11", "extra" }));
 }

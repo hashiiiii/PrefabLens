@@ -8,11 +8,11 @@ pub const Ref = struct {
 };
 
 pub const Entry = struct {
-    key: []const u8, // slice into the input buffer
+    key: []const u8, // decoded key, independent of YAML quoting
     value: *Node,
 };
 
-// A parsed Unity YAML value. scalar/key/guid are slices into the input buffer.
+// Plain text borrows the input buffer. Decoded strings live in the parse arena.
 pub const Node = union(enum) {
     map: []Entry,
     seq: []*Node,

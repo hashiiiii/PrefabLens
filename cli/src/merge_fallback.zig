@@ -21,6 +21,7 @@ pub fn build(
     force_conflict: bool,
 ) !Result {
     if (isBinary(base) or isBinary(ours) or isBinary(theirs)) {
+        if (force_conflict) return .{ .bytes = ours, .conflicted = true };
         // Git's binary fallback can only select an unchanged side or keep Ours unresolved.
         if (std.mem.eql(u8, ours, theirs) or std.mem.eql(u8, base, theirs))
             return .{ .bytes = ours, .conflicted = false };
@@ -81,7 +82,7 @@ fn conflictStyle(io: std.Io, arena: std.mem.Allocator) !Style {
     return std.meta.stringToEnum(Style, value) orelse error.InvalidConflictStyle;
 }
 
-fn marker(writer: *std.Io.Writer, byte: u8, size: u31, label: ?[]const u8) !void {
+fn marker(writer: *std.Io.Writer, byte: u8, size: command.MarkerSize, label: ?[]const u8) !void {
     try writer.splatByteAll(byte, size);
     if (label) |name| {
         try writer.writeByte(' ');

@@ -29,12 +29,22 @@ pub const Modification = struct {
         return if (self.target) |target| target.file_id else 0;
     }
 
+    fn targetGuid(self: Modification) []const u8 {
+        const target = self.target orelse return "";
+        return target.guid orelse "";
+    }
+
+    pub fn sameTarget(self: Modification, other: Modification) bool {
+        return self.targetFileId() == other.targetFileId() and std.mem.eql(u8, self.targetGuid(), other.targetGuid());
+    }
+
     pub fn effectiveValue(self: Modification) ?*Node {
         return self.object_reference orelse self.value;
     }
 
     pub fn key(self: Modification, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        return std.fmt.allocPrint(arena, "{d}:{s}", .{ self.targetFileId(), self.property_path });
+        const guid = self.targetGuid();
+        return std.fmt.allocPrint(arena, "{d}:{d}:{s}{s}", .{ self.targetFileId(), guid.len, guid, self.property_path });
     }
 };
 
@@ -154,14 +164,14 @@ pub fn sourceGuid(doc: *const model.Document) ?[]const u8 {
 }
 
 pub fn scalarModificationValue(doc: *const model.Document, property_path: []const u8) ?[]const u8 {
-    var target_file_id: ?i64 = null;
+    var first: ?Modification = null;
     var result: ?[]const u8 = null;
     var iterator = modifications(doc);
     while (iterator.next()) |modification| {
         if (!std.mem.eql(u8, modification.property_path, property_path)) continue;
         const value = modification.value orelse continue;
-        if (target_file_id == null) target_file_id = modification.targetFileId();
-        if (modification.targetFileId() == target_file_id.?) result = value.asScalar();
+        if (first == null) first = modification;
+        if (modification.sameTarget(first.?)) result = value.asScalar();
     }
     return result;
 }
@@ -224,6 +234,9 @@ test "prefab: scalar lookup keeps the first target and its last duplicate" {
         \\    - target: {fileID: 9, guid: source-guid, type: 3}
         \\      propertyPath: m_Name
         \\      value: Other target
+        \\    - target: {fileID: 8, guid: unrelated, type: 3}
+        \\      propertyPath: m_Name
+        \\      value: Another asset
     );
 
     // The first target identifies the instance. Only its later duplicate may replace the name.

@@ -17,6 +17,9 @@ test "writeReportFile writes the html into the given directory" {
     const path = try writeReportFile(testing.io, arena, dir, "Robot", "<!DOCTYPE html>x");
     try testing.expect(std.mem.indexOf(u8, path, "prefablens-Robot-") != null);
     try testing.expect(std.mem.endsWith(u8, path, ".html"));
+    // Two browser tabs must never end up reading the same overwritten report.
+    const second = try writeReportFile(testing.io, arena, dir, "Robot", "another diff");
+    try testing.expect(!std.mem.eql(u8, path, second));
     const back = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, arena, .limited(1024));
     try testing.expectEqualStrings("<!DOCTYPE html>x", back);
 }

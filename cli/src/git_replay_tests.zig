@@ -33,6 +33,7 @@ pub fn run(git: Git, scratch: []const u8, prefablens: []const u8) !void {
     try defaultOrderedPairs(ctx);
     try rootPick(ctx);
     try multipleBases(ctx);
+    try compoundWithMultipleBases(ctx);
     try conflictLifecycle(ctx);
     try pull(ctx);
     try std.Io.File.stdout().writeStreamingAll(git.io, "git replay integration: passed\n");
@@ -121,6 +122,37 @@ fn multipleBases(ctx: Context) !void {
     // The adapter must not accidentally select one parent or invent a root.
     try t.expectCode(try git.run(&.{ "merge", "--no-edit", "remote" }), 0, "preserve multiple merge bases");
     try expect(git, path, "--- !u!114 &1\nMonoBehaviour:\n  m_Left: 2\n  m_Right: 3\n  m_Unpicked: 3\n");
+    try assertClean(git);
+}
+
+fn compoundWithMultipleBases(ctx: Context) !void {
+    // Git can splice the two edits without a text conflict. Neither branch
+    // contained the resulting inverted interval, and only Git has the virtual base.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  interval:\n";
+    const original = prefix ++ "    start: 0\n    amount: 5\n    end: 100\n";
+    const later = prefix ++ "    start: 50\n    amount: 5\n    end: 100\n";
+    const earlier = prefix ++ "    start: 0\n    amount: 5\n    end: 10\n";
+    const asset = "Assets/Interval.asset";
+    var git = ctx.git;
+    git.cwd = try std.fs.path.join(git.arena, &.{ ctx.scratch, "compound-multiple-bases" });
+    try t.prepareRepository(git.io, git.arena, git.cwd, ctx.prefablens, .local, &.{
+        .{ .path = path, .base = base, .ours = ours, .theirs = parent },
+        .{ .path = asset, .base = original, .ours = original, .theirs = original },
+    });
+    const local = merge_git.trim(try git.output(&.{ "rev-parse", "local" }));
+    try git.ok(&.{ "merge", "-s", "ort", "--no-edit", "remote" });
+    try write(git, asset, later);
+    try git.ok(&.{ "commit", "-qam", "raise start" });
+    try git.ok(&.{ "switch", "-q", "remote" });
+    try git.ok(&.{ "merge", "-s", "ort", "--no-edit", local });
+    try write(git, asset, earlier);
+    try git.ok(&.{ "commit", "-qam", "lower end" });
+    try git.ok(&.{ "switch", "-q", "local" });
+    try t.expectCode(try git.run(&.{ "merge", "-s", "prefablens", "--no-commit", "remote" }), 1, "compound edit with multiple bases");
+    try t.expectStage(git.io, git.arena, git.cwd, asset, 2, later);
+    try t.expectStage(git.io, git.arena, git.cwd, asset, 3, earlier);
+    try git.ok(&.{ "merge", "--abort" });
+    try expect(git, asset, later);
     try assertClean(git);
 }
 

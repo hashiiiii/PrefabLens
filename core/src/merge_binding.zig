@@ -294,11 +294,24 @@ fn uniqueItem(sequence: *const model.Node, target: *const model.Node) ?*const mo
     }
     return found;
 }
+fn entryBytes(file: source.ParsedFile, node: *const model.Node) ?[]const u8 {
+    const span = file.completeEntrySpan(node) orelse return null;
+    return span.bytes(file.bytes);
+}
 fn itemBytes(file: source.ParsedFile, item: *const model.Node) ?[]const u8 {
     return file.sequenceItemBytes(item);
 }
 fn preserveItems(arena: std.mem.Allocator, result: *const model.Node, n: value.Nodes, files: [3]source.ParsedFile) mm.Error!*const model.Node {
     if (result.* != .seq or n.base == null or n.ours == null or n.theirs == null or n.base.?.* != .seq or n.ours.?.* != .seq or n.theirs.?.* != .seq) return result;
+    // A flow sequence owns its separators. Equal items alone cannot tell us
+    // which spelling to keep when only one branch reformatted the entry.
+    if (same(result, n.base) and same(result, n.ours) and same(result, n.theirs)) {
+        const base = entryBytes(files[0], n.base.?) orelse return result;
+        const ours = entryBytes(files[1], n.ours.?) orelse return result;
+        const theirs = entryBytes(files[2], n.theirs.?) orelse return result;
+        if (std.mem.eql(u8, base, theirs) or std.mem.eql(u8, ours, theirs)) return n.ours.?;
+        if (std.mem.eql(u8, base, ours)) return n.theirs.?;
+    }
     if (try headerBytes(arena, files[0], n.base.?)) |base_header| {
         if (try headerBytes(arena, files[1], n.ours.?)) |ours_header| {
             if (try headerBytes(arena, files[2], n.theirs.?)) |theirs_header| {
@@ -361,9 +374,12 @@ fn preserveItems(arena: std.mem.Allocator, result: *const model.Node, n: value.N
         } else false;
         if (has_bytes) continue;
         const selected = uniqueItem(n.theirs.?, item.*) orelse uniqueItem(n.ours.?, item.*) orelse uniqueItem(n.base.?, item.*) orelse continue;
-        if (item.* != selected) {
+        if (item.* == selected) continue;
+        for (files) |file| {
+            if (itemBytes(file, selected) == null) continue;
             item.* = @constCast(selected);
             changed = true;
+            break;
         }
     }
     return if (changed) try value.node(arena, .{ .seq = items }) else result;
@@ -393,5 +409,8 @@ fn headerBytes(arena: std.mem.Allocator, file: source.ParsedFile, n: *const mode
     const entry = file.entry_spans.get(n) orelse return null;
     const end = if (std.mem.indexOfScalarPos(u8, file.bytes, entry.key.start, '\n')) |index| index + 1 else file.bytes.len;
     if (entry.value.end > end) return null;
-    return try std.mem.concat(arena, u8, &.{ file.bytes[entry.whole.start..entry.value.start], file.bytes[entry.value.end..end] });
+    // Compare the same header that survives a block replacement. Only an
+    // inline empty sequence owns the space before its opening bracket.
+    const span = if (n.* == .seq and n.seq.len == 0) yaml.sequenceSpan(file, n) orelse entry.value else entry.value;
+    return try std.mem.concat(arena, u8, &.{ file.bytes[entry.whole.start..span.start], file.bytes[span.end..end] });
 }

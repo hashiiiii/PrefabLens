@@ -75,6 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try automatic(ctx);
     try unityInvariants(ctx);
+    try strategyWithoutDriver(ctx);
     try @import("git_nonunity_tests.zig").run(ctx.git, scratch, prefablens);
     try @import("git_replay_tests.zig").run(ctx.git, scratch, prefablens);
     try nonInteractive(ctx);
@@ -166,6 +167,33 @@ fn unityInvariants(ctx: Context) !void {
         try git.ok(&.{ "merge", "--abort" });
         for (files) |file| try expectFile(git, file.path, file.ours);
     }
+}
+
+fn strategyWithoutDriver(ctx: Context) !void {
+    // Only .prefab has a driver in this repository. Git can merge each pair
+    // of hunks below, but committing either result would lose Unity data.
+    const material = "# Generated\n--- !u!21 &1\nMaterial:\n  m_Texture: ";
+    const fields = "\n  name: One\n  value: 1\n";
+    const child = "--- !u!28 &2\nTexture2D:\n  m_Name: Two\n";
+    const header = "--- !u!114 &1\n";
+    const body = "MonoBehaviour:\n  name: One\n  other: 1\n  value: ";
+    const files = [_]t.FileSides{
+        .{
+            .path = "Assets/Material.mat",
+            .base = material ++ "{fileID: 0}" ++ fields ++ child,
+            .ours = material ++ "{fileID: 2}" ++ fields ++ child,
+            .theirs = material ++ "{fileID: 0}" ++ fields,
+        },
+        .{ .path = "Assets/Partial.asset", .base = header ++ body ++ "1\n", .ours = header ++ body ++ "2\n", .theirs = body ++ "1\n" },
+    };
+    const git = try ctx.repo("no-driver", &files);
+    try t.expectCode(try git.run(&.{ "merge", "-s", "prefablens", "--no-edit", "remote" }), 1, "strategy without driver");
+    for (files) |file| {
+        try markers(git, file.path);
+        try t.require((try git.output(&.{ "ls-files", "-u", "--", file.path })).len != 0, file.path);
+    }
+    try git.ok(&.{ "merge", "--abort" });
+    for (files) |file| try expectFile(git, file.path, file.ours);
 }
 
 fn nonInteractive(ctx: Context) !void {
@@ -499,6 +527,27 @@ fn candidateEncoding(ctx: Context) !void {
 }
 
 fn cleanRenames(ctx: Context) !void {
+    // A rename must not let Git combine two valid intervals into one inverted
+    // interval when the file has no merge driver. All three inputs must survive.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  interval:\n";
+    const original = prefix ++ "    start: 0\n    amount: 5\n    end: 100\n";
+    const later = prefix ++ "    start: 50\n    amount: 5\n    end: 100\n";
+    const earlier = prefix ++ "    start: 0\n    amount: 5\n    end: 10\n";
+    for ([_]bool{ false, true }) |reverse| {
+        const git = try ctx.repo(if (reverse) "interval-remote" else "interval-local", &.{.{ .path = "Assets/A.asset", .base = original, .ours = later, .theirs = earlier }});
+        if (reverse) try git.ok(&.{ "switch", "-q", "remote" });
+        try git.ok(&.{ "mv", "Assets/A.asset", "Assets/B.asset" });
+        try git.ok(&.{ "commit", "-qm", "rename interval" });
+        if (reverse) try git.ok(&.{ "switch", "-q", "local" });
+        try t.expectCode(try git.run(&.{ "merge", "--no-commit", "remote" }), 1, "a renamed interval requires one decision");
+        try markers(git, "Assets/B.asset");
+        try t.require(std.mem.eql(u8, original, try git.output(&.{ "show", ":1:Assets/B.asset" })), "lost interval base");
+        try t.require(std.mem.eql(u8, later, try git.output(&.{ "show", ":2:Assets/B.asset" })), "lost local interval");
+        try t.require(std.mem.eql(u8, earlier, try git.output(&.{ "show", ":3:Assets/B.asset" })), "lost incoming interval");
+        try git.ok(&.{ "merge", "--abort" });
+        try expectFile(git, if (reverse) "Assets/A.asset" else "Assets/B.asset", later);
+    }
+
     try independentAdditions(ctx);
     const plain_base = "--- !u!114 &1\nMonoBehaviour:\n  m_Items: [A, B]\n";
     const plain_edit = "--- !u!114 &1\nMonoBehaviour:\n  m_Items: [A, C]\n";

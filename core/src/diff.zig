@@ -125,11 +125,11 @@ test "diff: nested field path and added field" {
     try testing.expect(saw_y and saw_added_scale);
 }
 
-test "diff: duplicate before fileIDs match the first occurrence" {
+test "diff: duplicate file IDs cannot hide a change on either side" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Malformed anchors can produce duplicate fileIDs. Matching the first occurrence keeps the diff deterministic.
+    // Picking one duplicate would let the hierarchy and field indexes disagree.
     const before =
         \\--- !u!114 &5
         \\MonoBehaviour:
@@ -143,13 +143,8 @@ test "diff: duplicate before fileIDs match the first occurrence" {
         \\MonoBehaviour:
         \\  hp: 150
     ;
-    const fd = try compute(arena, before, after);
-    const d = findDoc(fd, 5).?;
-    try testing.expectEqual(model.Status.modified, d.component.status);
-    try testing.expectEqual(@as(usize, 1), d.component.fields.len);
-    // First occurrence wins: before is 100, not the duplicate's 999.
-    try testing.expectEqualStrings("100", d.component.fields[0].before.?.scalar);
-    try testing.expectEqualStrings("150", d.component.fields[0].after.?.scalar);
+    try testing.expectError(error.DuplicateFileId, compute(arena, before, after));
+    try testing.expectError(error.DuplicateFileId, compute(arena, after, before));
 }
 
 test "diff: stripped documents are excluded from docs but kept in before/after" {
@@ -433,9 +428,9 @@ fn buildIndex(arena: std.mem.Allocator, docs: []model.Document) !std.AutoHashMap
     var idx = std.AutoHashMap(i64, *model.Document).init(arena);
     try idx.ensureTotalCapacity(@intCast(docs.len));
     for (docs) |*d| {
-        // Malformed anchors can repeat a fileID; retaining the first occurrence makes matching deterministic.
         const gop = idx.getOrPutAssumeCapacity(d.file_id);
-        if (!gop.found_existing) gop.value_ptr.* = d;
+        if (gop.found_existing) return error.DuplicateFileId;
+        gop.value_ptr.* = d;
     }
     return idx;
 }

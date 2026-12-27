@@ -1,4 +1,5 @@
 const std = @import("std");
+const yaml_scalar = @import("yaml_scalar.zig");
 const model = @import("model.zig");
 const source_map = @import("source.zig");
 const Node = model.Node;
@@ -250,7 +251,7 @@ test "parse: quoted keys and apostrophes in plain keys remain map entries" {
 
     const items = model.findValue(doc.body.map, "items").?.seq;
     try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expectEqualStrings("first", model.findValue(items[0].map, "'key'").?.scalar);
+    try testing.expectEqualStrings("first", model.findValue(items[0].map, "key").?.scalar);
     try testing.expectEqualStrings("second", model.findValue(items[0].map, "other").?.scalar);
     try testing.expectEqualStrings("third", model.findValue(items[1].map, "can't").?.scalar);
 }
@@ -392,8 +393,7 @@ test "parse: malformed class id and anchor default to 0" {
         \\GameObject:
         \\  m_Name: A
     ;
-    // diff's first-occurrence-wins (duplicate fileID) relies on this fall-through to 0,
-    // so pin that it degrades to 0 rather than a parse error.
+    // The tolerant reader keeps the document even when it cannot recover its identity.
     const doc = try parseOne(arena, src);
     try testing.expectEqual(@as(u32, 0), doc.class_id);
     try testing.expectEqual(@as(i64, 0), doc.file_id);
@@ -628,7 +628,10 @@ fn tokenize(arena: std.mem.Allocator, source_bytes: []const u8, join_folded_line
             continue;
         }
         const content = withoutComment(raw_content);
-        if (content.len != 0 and content[0] != '%' and content[0] != '#') {
+        // Only leading directives precede the document. Dropping a line that
+        // starts with % inside a mapping could hide an unsupported field.
+        if (content.len != 0 and content[0] == '%' and lines.items.len == 0 and indent == 0) continue;
+        if (content.len != 0 and content[0] != '#') {
             folded_text = .empty;
             try lines.append(arena, .{
                 .indent = indent,
@@ -649,7 +652,7 @@ fn shouldContinueLine(prev: Line, indent: usize) bool {
         const kv = splitKeyValue(text);
         const value = if (kv.has_colon) kv.value else text;
         if (value.len == 0) return false;
-        if (looksLikeMapEntry(text)) return indent > prev.indent + 2;
+        if (looksLikeMapEntry(text)) return indent > prev.indent + (prev.text.len - text.len);
         return true;
     }
     const kv = splitKeyValue(prev.text);
@@ -697,14 +700,23 @@ fn withoutComment(line: []const u8) []const u8 {
     return line;
 }
 
-pub fn parse(arena: std.mem.Allocator, source_bytes: []const u8) Error![]Document {
+fn validText(bytes: []const u8) bool {
+    return std.unicode.utf8ValidateSlice(bytes) and std.mem.indexOfScalar(u8, bytes, 0) == null;
+}
+
+pub const ReadError = Error || error{ InvalidText, DuplicateKey };
+
+pub fn parse(arena: std.mem.Allocator, source_bytes: []const u8) ReadError![]Document {
+    if (!validText(source_bytes)) return error.InvalidText;
     var p = Parser{
         .arena = arena,
         .source_bytes = source_bytes,
         .lines = try tokenize(arena, source_bytes, true),
         .track_source = false,
     };
-    return parseDocuments(&p);
+    const documents = try parseDocuments(&p);
+    for (p.diagnostics.items) |diagnostic| if (diagnostic == .duplicate_key) return error.DuplicateKey;
+    return documents;
 }
 
 pub fn parseSpanned(arena: std.mem.Allocator, source_bytes: []const u8) Error!source_map.ParsedFile {
@@ -716,6 +728,18 @@ pub fn parseSpanned(arena: std.mem.Allocator, source_bytes: []const u8) Error!so
         .lines = try tokenize(arena, source_bytes, false),
         .track_source = true,
     };
+    // A custom resolution can introduce invalid text after planning. Diagnose it
+    // here so both merge inputs and the fully patched result use the same rule.
+    if (!validText(source_bytes)) try p.diagnostics.append(arena, .invalid_text);
+    // A bare CR is a YAML line break, but the span index splits on LF only.
+    var remaining = source_bytes;
+    while (std.mem.indexOfScalar(u8, remaining, '\r')) |at| {
+        remaining = remaining[at + 1 ..];
+        if (remaining.len == 0 or remaining[0] != '\n') {
+            try p.diagnostics.append(arena, .invalid_text);
+            break;
+        }
+    }
     const documents = try parseDocuments(&p);
     return .{
         .bytes = source_bytes,
@@ -755,26 +779,21 @@ fn parseDocuments(p: *Parser) Error![]Document {
 
 fn parseDocument(p: *Parser) Error!Document {
     const header = p.advance().?; // "--- !u!1 &123 [stripped]"
-    var class_id: u32 = 0;
-    var file_id: i64 = 0;
-    var stripped = false;
-    var valid_class = false;
-    var valid_file = false;
     var toks = std.mem.tokenizeScalar(u8, header.text, ' ');
-    while (toks.next()) |t| {
-        if (std.mem.startsWith(u8, t, "!u!")) {
-            const parsed = std.fmt.parseInt(u32, t[3..], 10) catch null;
-            class_id = parsed orelse 0;
-            valid_class = parsed != null;
-        } else if (std.mem.startsWith(u8, t, "&")) {
-            const parsed = std.fmt.parseInt(i64, t[1..], 10) catch null;
-            file_id = parsed orelse 0;
-            valid_file = parsed != null;
-        } else if (std.mem.eql(u8, t, "stripped")) {
-            stripped = true;
-        }
-    }
-    if (!valid_class or !valid_file) try p.diagnostics.append(p.arena, .invalid_document_header);
+    const marker = toks.next() orelse "";
+    const class = std.mem.cutPrefix(u8, toks.next() orelse "", "!u!") orelse "";
+    const anchor = std.mem.cutPrefix(u8, toks.next() orelse "", "&") orelse "";
+    const class_id = std.fmt.parseInt(u32, class, 10) catch 0;
+    const file_id = std.fmt.parseInt(i64, anchor, 10) catch 0;
+    const suffix = toks.next();
+    const stripped = suffix != null and std.mem.eql(u8, suffix.?, "stripped");
+    // Unity reads the header more strictly than a fileID field. Extra spaces
+    // or a leading plus can make it skip the entire component on import.
+    if (header.indent != 0 or !std.mem.eql(u8, marker, "---") or class_id == 0 or file_id == 0 or
+        std.mem.indexOfAny(u8, class, "_+") != null or std.mem.indexOfAny(u8, anchor, "_+") != null or
+        std.mem.indexOf(u8, std.mem.trimEnd(u8, header.text, " "), "  ") != null or
+        (suffix != null and !stripped) or toks.next() != null)
+        try p.diagnostics.append(p.arena, .invalid_document_header);
 
     var type_name: []const u8 = "";
     var body: *Node = undefined;
@@ -784,6 +803,14 @@ fn parseDocument(p: *Parser) Error!Document {
             if (first.indent != 0 or !std.mem.endsWith(u8, first.text, ":"))
                 try p.diagnostics.append(p.arena, .missing_type_name);
             type_name = stripTrailingColon(first.text);
+            if (p.track_source) {
+                if (@import("classid.zig").typeName(class_id)) |known| {
+                    if (!std.mem.eql(u8, known, type_name)) try p.diagnostics.append(p.arena, .invalid_document_header);
+                }
+                // The root stays a raw Unity type name, never a quoted field key.
+                if (!yaml_scalar.validToken(type_name, .block) or type_name[0] == '\'' or type_name[0] == '"')
+                    try p.diagnostics.append(p.arena, .missing_type_name);
+            }
             body = try parseBlock(p, indentOfNext(p, 2), 0);
             // Downstream reads body.map unconditionally. A malformed body parsed as a
             // sequence must not escape as a non-map node.
@@ -858,15 +885,14 @@ fn parseMap(p: *Parser, indent: usize, depth: usize) Error!*Node {
         _ = p.advance();
         const kv = splitKeyValue(line.text);
         if (!kv.has_colon) try p.diagnostics.append(p.arena, .invalid_map_entry);
-        if (p.track_source and mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(p.arena, .duplicate_key);
         const value = if (kv.value.len == 0)
             try parseNestedValue(p, indent, depth)
         else
-            try parseValue(p, kv.value, depth);
+            try parseValue(p, kv.value, depth, .block);
         if (kv.has_colon) try putEntrySpan(p, value, kv, line.whole, .invalid_map_entry);
-        try entries.append(p.arena, .{ .key = kv.key, .value = value });
+        try appendEntry(p, &entries, kv.key, value, .block);
     }
-    const node = try makeNode(p.arena, .{ .map = try entries.toOwnedSlice(p.arena) });
+    const node = try mapping(p, &entries, depth != 0);
     const end = if (p.pos > 0) p.lines[p.pos - 1].whole.end else start;
     if (p.track_source) try p.node_spans.put(p.arena, node, .{ .start = start, .end = end });
     return node;
@@ -894,24 +920,23 @@ fn parseSeq(p: *Parser, indent: usize, depth: usize) Error!*Node {
         if (!(std.mem.startsWith(u8, line.text, "- ") or std.mem.eql(u8, line.text, "-"))) break;
         _ = p.advance();
         const rest = if (line.text.len >= 2) std.mem.trimStart(u8, line.text[1..], " ") else "";
-        if (rest.len == 0) {
-            // Lone "-": this item's nested block continues at a deeper indent.
-            const ci = indentOfNext(p, indent + 2);
-            const item = try parseBlock(p, ci, depth + 1);
-            const end = if (p.pos > 0) p.lines[p.pos - 1].whole.end else line.whole.end;
-            if (p.track_source) try p.sequence_item_spans.put(p.arena, item, .{ .start = line.whole.start, .end = end });
-            try items.append(p.arena, item);
-        } else if (looksLikeMapEntry(rest)) {
-            // Compact map item: the first entry is on the dash line, the rest at indent+2.
-            const item = try parseSeqMapItem(p, indent, rest, depth, line.whole.start);
-            const end = if (p.pos > 0) p.lines[p.pos - 1].whole.end else line.whole.end;
-            if (p.track_source) try p.sequence_item_spans.put(p.arena, item, .{ .start = line.whole.start, .end = end });
-            try items.append(p.arena, item);
-        } else {
-            const item = try parseValue(p, rest, depth);
-            if (p.track_source) try p.sequence_item_spans.put(p.arena, item, line.whole);
-            try items.append(p.arena, item);
-        }
+        const item = if (rest.len == 0) blk: {
+            // Only a deeper block belongs to this dash. A sibling or a parent
+            // field leaves an empty item, just as a blank mapping value does.
+            if (p.peek()) |next| {
+                if (next.indent > indent) break :blk try parseBlock(p, next.indent, depth + 1);
+            }
+            break :blk try makeNode(p.arena, .{ .scalar = "" });
+        } else if (looksLikeMapEntry(rest)) blk: {
+            // Extra spaces after the dash also shift the continuation column.
+            const column = indent + (line.text.len - rest.len);
+            break :blk try parseSeqMapItem(p, column, rest, depth, line.whole.start);
+        } else try parseValue(p, rest, depth, .block);
+        if (p.track_source) try p.sequence_item_spans.put(p.arena, item, .{
+            .start = line.whole.start,
+            .end = p.lines[p.pos - 1].whole.end,
+        });
+        try items.append(p.arena, item);
     }
     const node = try makeNode(p.arena, .{ .seq = try items.toOwnedSlice(p.arena) });
     const end = if (p.pos > 0) p.lines[p.pos - 1].whole.end else start;
@@ -923,22 +948,16 @@ fn parseSeq(p: *Parser, indent: usize, depth: usize) Error!*Node {
 //   - target: {fileID: 0}
 //     propertyPath: m_Name
 //     value: Foo
-fn parseSeqMapItem(p: *Parser, dash_indent: usize, first_line: []const u8, depth: usize, item_start: usize) Error!*Node {
+fn parseSeqMapItem(p: *Parser, key_indent: usize, first_line: []const u8, depth: usize, item_start: usize) Error!*Node {
     var entries: std.ArrayList(Entry) = .empty;
-    // All of the item's keys line up at the column right after "- ".
-    const key_indent = dash_indent + 2;
     const kv = splitKeyValue(first_line);
     if (!kv.has_colon) try p.diagnostics.append(p.arena, .invalid_map_entry);
-    if (kv.value.len == 0) {
-        const value = try parseNestedValue(p, key_indent, depth);
-        try entries.append(p.arena, .{ .key = kv.key, .value = value });
-        try putEntrySpan(p, value, kv, spanForSlice(p.source_bytes, first_line), .invalid_map_entry);
-    } else {
-        const value = try parseValue(p, kv.value, depth);
-        try entries.append(p.arena, .{ .key = kv.key, .value = value });
-        try putEntrySpan(p, value, kv, spanForSlice(p.source_bytes, first_line), .invalid_map_entry);
-    }
-    // Continuation entries are 2 deeper than the dash (aligned right after "- ").
+    const first_value = if (kv.value.len == 0)
+        try parseNestedValue(p, key_indent, depth)
+    else
+        try parseValue(p, kv.value, depth, .block);
+    try appendEntry(p, &entries, kv.key, first_value, .block);
+    try putEntrySpan(p, first_value, kv, spanForSlice(p.source_bytes, first_line), .invalid_map_entry);
     while (p.peek()) |line| {
         if (line.indent != key_indent) break;
         if (std.mem.startsWith(u8, line.text, "- ") or std.mem.eql(u8, line.text, "-")) break;
@@ -946,15 +965,14 @@ fn parseSeqMapItem(p: *Parser, dash_indent: usize, first_line: []const u8, depth
         _ = p.advance();
         const e = splitKeyValue(line.text);
         if (!e.has_colon) try p.diagnostics.append(p.arena, .invalid_map_entry);
-        if (p.track_source and mapContainsKey(entries.items, e.key)) try p.diagnostics.append(p.arena, .duplicate_key);
         const value = if (e.value.len == 0)
             try parseNestedValue(p, key_indent, depth)
         else
-            try parseValue(p, e.value, depth);
+            try parseValue(p, e.value, depth, .block);
         try putEntrySpan(p, value, e, line.whole, .invalid_map_entry);
-        try entries.append(p.arena, .{ .key = e.key, .value = value });
+        try appendEntry(p, &entries, e.key, value, .block);
     }
-    const node = try makeNode(p.arena, .{ .map = try entries.toOwnedSlice(p.arena) });
+    const node = try mapping(p, &entries, true);
     const item_end = if (p.pos > 0) p.lines[p.pos - 1].whole.end else item_start;
     if (p.track_source) try p.node_spans.put(p.arena, node, .{ .start = item_start, .end = item_end });
     return node;
@@ -1004,13 +1022,22 @@ fn emptyMap(arena: std.mem.Allocator) std.mem.Allocator.Error!*Node {
     return makeNode(arena, .{ .map = &[_]Entry{} });
 }
 
-// Only source-aware parsing reports duplicate keys. Scanning the preceding
-// entries for every key would make ordinary diffs quadratic on large maps.
-fn mapContainsKey(entries: []const Entry, key: []const u8) bool {
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.key, key)) return true;
+fn appendEntry(p: *Parser, entries: *std.ArrayList(Entry), raw_key: []const u8, value: *Node, style: yaml_scalar.Style) Error!void {
+    // Entry spans retain the original token. Matching must use its decoded
+    // value or quoting can hide a duplicate field or a Unity reference.
+    const key = yaml_scalar.decode(p.arena, raw_key) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidValue => blk: {
+            try p.diagnostics.append(p.arena, .invalid_map_entry);
+            break :blk raw_key;
+        },
+    };
+    if (p.track_source) {
+        if (key.len == 0 or !yaml_scalar.validToken(raw_key, style) or
+            (raw_key[0] != '\'' and raw_key[0] != '"' and std.mem.indexOfAny(u8, raw_key, "{}\t") != null))
+            try p.diagnostics.append(p.arena, .invalid_map_entry);
     }
-    return false;
+    try entries.append(p.arena, .{ .key = key, .value = value });
 }
 
 fn stripTrailingColon(s: []const u8) []const u8 {
@@ -1043,9 +1070,9 @@ fn splitKeyValue(raw: []const u8) KV {
         }
     }
     while (i < line.len) : (i += 1) {
-        if (line[i] == ':' and (i + 1 == line.len or line[i + 1] == ' ')) {
+        if (line[i] == ':' and (i + 1 == line.len or line[i + 1] == ' ' or line[i + 1] == '\t')) {
             const key = std.mem.trim(u8, line[0..i], " ");
-            const value = std.mem.trim(u8, line[i + 1 ..], " ");
+            const value = std.mem.trim(u8, line[i + 1 ..], " \t");
             return .{ .key = key, .value = value, .has_colon = true };
         }
     }
@@ -1053,15 +1080,15 @@ fn splitKeyValue(raw: []const u8) KV {
 }
 
 fn looksLikeMapEntry(s: []const u8) bool {
-    if (s.len > 0 and s[0] == '{') return false; // a flow value, not a map entry
+    if (s.len > 0 and (s[0] == '{' or s[0] == '[')) return false;
     const kv = splitKeyValue(s);
     return kv.has_colon and kv.key.len > 0;
 }
 
-fn parseValue(p: *Parser, raw: []const u8, depth: usize) Error!*Node {
+fn parseValue(p: *Parser, raw: []const u8, depth: usize, style: yaml_scalar.Style) Error!*Node {
     const arena = p.arena;
     if (depth > max_nesting_depth) return error.NestingTooDeep;
-    const s = std.mem.trim(u8, raw, " ");
+    const s = std.mem.trim(u8, raw, " \t");
     if (s.len == 0) return makeNode(arena, .{ .scalar = "" });
     const n = if (s[0] == '{') blk: {
         if (s.len < 2 or s[s.len - 1] != '}') try p.diagnostics.append(arena, .invalid_flow_value);
@@ -1070,17 +1097,8 @@ fn parseValue(p: *Parser, raw: []const u8, depth: usize) Error!*Node {
         if (s.len < 2 or s[s.len - 1] != ']') try p.diagnostics.append(arena, .invalid_flow_value);
         break :blk try parseFlowSeq(p, s, depth);
     } else blk: {
-        // A plain scalar cannot contain another mapping separator. Otherwise
-        // two joined field lines could pass merge validation as a single value.
-        if (s[0] != '\'' and s[0] != '"') {
-            for (s, 0..) |c, i| {
-                if (c == ':' and (i + 1 == s.len or std.ascii.isWhitespace(s[i + 1]))) {
-                    try p.diagnostics.append(arena, .invalid_map_entry);
-                    break;
-                }
-            }
-        }
-        const scalar = @import("yaml_scalar.zig").decode(arena, s) catch |err| switch (err) {
+        if (p.track_source and !yaml_scalar.validToken(s, style)) try p.diagnostics.append(arena, .invalid_flow_value);
+        const scalar = yaml_scalar.decode(arena, s) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidValue => {
                 try p.diagnostics.append(arena, .invalid_flow_value);
@@ -1103,9 +1121,7 @@ fn parseValue(p: *Parser, raw: []const u8, depth: usize) Error!*Node {
 // scalar nodes for them, but leave other spellings to the full flow parser.
 fn simpleReference(inner: []const u8, track_source: bool) ?model.Ref {
     const value = std.mem.cutPrefix(u8, std.mem.trim(u8, inner, " "), "fileID: ") orelse return null;
-    if (std.fmt.parseInt(i64, std.mem.trim(u8, value, " "), 10)) |file_id| {
-        return .{ .file_id = file_id };
-    } else |_| {}
+    if (referenceInteger(value)) |file_id| return .{ .file_id = file_id };
 
     // Merge needs the inner entry spans and strict GUID diagnostics. Two-way
     // diffs retain even short GUIDs, just like the general parser.
@@ -1115,9 +1131,9 @@ fn simpleReference(inner: []const u8, track_source: bool) ?model.Ref {
     if (guid.len == 0) return null;
     for (guid) |byte| if (!std.ascii.isHex(byte)) return null;
     return .{
-        .file_id = std.fmt.parseInt(i64, file_id, 10) catch return null,
+        .file_id = referenceInteger(file_id) orelse return null,
         .guid = guid,
-        .type_id = std.fmt.parseInt(i64, type_id, 10) catch return null,
+        .type_id = referenceInteger(type_id) orelse return null,
     };
 }
 
@@ -1142,23 +1158,52 @@ fn parseFlow(p: *Parser, s: []const u8, depth: usize) Error!*Node {
             try p.diagnostics.append(arena, .invalid_flow_value);
             continue;
         }
-        if (p.track_source and mapContainsKey(entries.items, kv.key)) try p.diagnostics.append(arena, .duplicate_key);
-        const value = try parseValue(p, kv.value, depth + 1);
+        if (std.mem.endsWith(u8, part, ":")) try p.diagnostics.append(arena, .invalid_flow_value);
+        const value = try parseValue(p, kv.value, depth + 1, .flow);
         try putEntrySpan(p, value, kv, spanForSlice(p.source_bytes, part), .invalid_flow_value);
-        try entries.append(arena, .{ .key = kv.key, .value = value });
+        try appendEntry(p, &entries, kv.key, value, .flow);
     }
     if (it.invalid and !iterator_error_reported) try p.diagnostics.append(arena, .invalid_flow_value);
+    return mapping(p, &entries, true);
+}
+
+// Block and flow syntax describe the same reference. Only the document body
+// itself is always a map, even if the component declares a field named fileID.
+fn mapping(p: *Parser, entries: *std.ArrayList(Entry), allow_reference: bool) Error!*Node {
+    const arena = p.arena;
     const es = try entries.toOwnedSlice(arena);
-    if (model.findValue(es, "fileID")) |fid_node| {
-        const valid_reference = objectReferenceIsValid(es);
-        if (!valid_reference) try p.diagnostics.append(arena, .invalid_flow_value);
+    if (try hasDuplicateKey(arena, es)) try p.diagnostics.append(arena, .duplicate_key);
+    if (allow_reference) if (model.findValue(es, "fileID")) |fid_node| {
+        // A custom record can have a fileID field too. Keep the entire map for
+        // diffs and let merge reject the ambiguous shape via diagnostics.
+        if (!objectReferenceIsValid(es)) {
+            try p.diagnostics.append(arena, .invalid_flow_value);
+            for (es) |entry| {
+                if (!std.mem.eql(u8, entry.key, "fileID") and !std.mem.eql(u8, entry.key, "guid") and
+                    !std.mem.eql(u8, entry.key, "type")) return makeNode(arena, .{ .map = es });
+            }
+        }
         return makeNode(arena, .{ .ref = .{
             .file_id = scalarToI64(fid_node) orelse 0,
             .guid = if (model.findValue(es, "guid")) |g| scalarString(g) else null,
             .type_id = if (model.findValue(es, "type")) |t| scalarToI64(t) else null,
         } });
-    }
+    };
     return makeNode(arena, .{ .map = es });
+}
+
+fn hasDuplicateKey(arena: std.mem.Allocator, entries: []const Entry) !bool {
+    // Small flow maps dominate Unity assets. Large dictionaries need a linear
+    // check, but an index per vector would stay allocated in the parse arena.
+    if (entries.len <= 16) {
+        for (entries, 0..) |entry, i| if (model.findValue(entries[0..i], entry.key) != null) return true;
+        return false;
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
+    try seen.ensureTotalCapacity(arena, @intCast(entries.len));
+    for (entries) |entry| if (seen.getOrPutAssumeCapacity(entry.key).found_existing) return true;
+    return false;
 }
 
 fn objectReferenceIsValid(entries: []const Entry) bool {
@@ -1178,11 +1223,12 @@ fn objectReferenceIsValid(entries: []const Entry) bool {
         }
     }
     if (file_id_count != 1) return false;
-    if (scalarToI64(model.findValue(entries, "fileID").?) == null) return false;
+    const file_id = scalarToI64(model.findValue(entries, "fileID").?) orelse return false;
     if (guid_count == 0 and type_count == 0) return true;
     if (guid_count != 1 or type_count != 1) return false;
     const guid = scalarString(model.findValue(entries, "guid").?) orelse return false;
-    if (!isUnityGuid(guid)) return false;
+    // An empty GUID cannot prove that a non-null target lives in another asset.
+    if (!isUnityGuid(guid) or (file_id != 0 and std.mem.allEqual(u8, guid, '0'))) return false;
     return scalarToI64(model.findValue(entries, "type").?) != null;
 }
 
@@ -1203,7 +1249,7 @@ fn scalarString(n: *const Node) ?[]const u8 {
 
 fn parseFlowSeq(p: *Parser, s: []const u8, depth: usize) Error!*Node {
     const arena = p.arena;
-    const inner = std.mem.trim(u8, stripBrackets(s, '[', ']'), " ");
+    const inner = std.mem.trim(u8, stripBrackets(s, '[', ']'), " \t");
     var items: std.ArrayList(*Node) = .empty;
     if (inner.len != 0) {
         var it = splitTopLevel(inner);
@@ -1213,11 +1259,11 @@ fn parseFlowSeq(p: *Parser, s: []const u8, depth: usize) Error!*Node {
                 try p.diagnostics.append(arena, .invalid_flow_value);
                 iterator_error_reported = true;
             }
-            const t = std.mem.trim(u8, part, " ");
+            const t = std.mem.trim(u8, part, " \t");
             if (t.len == 0) {
                 try p.diagnostics.append(arena, .invalid_flow_value);
             } else {
-                try items.append(arena, try parseValue(p, t, depth + 1));
+                try items.append(arena, try parseValue(p, t, depth + 1, .flow));
             }
         }
         if (it.invalid and !iterator_error_reported) try p.diagnostics.append(arena, .invalid_flow_value);
@@ -1226,7 +1272,13 @@ fn parseFlowSeq(p: *Parser, s: []const u8, depth: usize) Error!*Node {
 }
 
 fn scalarToI64(n: *const Node) ?i64 {
-    const s = scalarString(n) orelse return null;
+    return referenceInteger(scalarString(n) orelse return null);
+}
+
+fn referenceInteger(s: []const u8) ?i64 {
+    // Zig accepts separators in decimal literals. They must not make distinct
+    // Unity identifiers alias the same target in either reference parser.
+    if (std.mem.indexOfScalar(u8, s, '_') != null) return null;
     return std.fmt.parseInt(i64, std.mem.trim(u8, s, " "), 10) catch null;
 }
 
@@ -1338,16 +1390,19 @@ fn splitTopLevel(s: []const u8) TopLevelIter {
 /// (LightingDataAsset etc.), so the leading bytes are the ground truth.
 /// Directives (%...) may precede the first document; anything else decides.
 pub fn isUnityYaml(src: []const u8) bool {
-    var head = src[0..@min(src.len, 512)];
-    // Unity writes no BOM, but external tools may prepend one; parse() still
-    // finds the documents, so the sniff must not disagree with it.
-    head = std.mem.cutPrefix(u8, head, source_map.bom) orelse head;
+    // A fixed prefix can end inside a comment and send a Unity file to
+    // Git's text merger, which cannot validate the merged references.
+    const head = std.mem.cutPrefix(u8, src, source_map.bom) orelse src;
     var lines = std.mem.splitScalar(u8, head, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (std.mem.startsWith(u8, line, "%TAG !u!")) return true;
-        if (std.mem.startsWith(u8, line, "--- !u!")) return true;
-        if (line.len == 0 or line[0] == '%') continue;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var tokens = std.mem.tokenizeAny(u8, line, " \t");
+        const first = tokens.next() orelse continue;
+        if (std.mem.eql(u8, first, "---") or std.mem.eql(u8, first, "%TAG")) {
+            if (std.mem.startsWith(u8, tokens.next() orelse "", "!u!")) return true;
+        }
+        if (line[0] == '%') continue;
         return false;
     }
     return false;
@@ -1374,4 +1429,31 @@ test "isUnityYaml: accepts UnityYAML heads, rejects other content" {
     try testing.expect(!isUnityYaml("\x00\x01\x02binary"));
     // Empty input: an absent side is "missing", never "UnityYAML".
     try testing.expect(!isUnityYaml(""));
+}
+
+test "an empty list item cannot take the next item or its parent's fields" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const text = "--- !u!114 &1\nMonoBehaviour:\n  items:\n  -\n  -\n    name: child\n  -\n  score: 2\n";
+    // A blank item changes neither the index of the next item nor the path to score.
+    const parsed = try parseSpanned(arena, text);
+    const body = parsed.documents[0].body;
+    try testing.expect(body.get("score") != null);
+    try testing.expectEqualStrings("2", body.get("score").?.scalar);
+    const items = body.get("items").?.seq;
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqualStrings("", items[0].scalar);
+    try testing.expectEqualStrings("child", items[1].get("name").?.scalar);
+    try testing.expectEqualStrings("  -\n", parsed.sequenceItemBytes(items[2]).?);
+}
+
+test "a flow sequence inside a list keeps its reference items" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    // The colon in a nested reference is not the separator of a block map.
+    const doc = try parseOne(memory.allocator(), "--- !u!114 &1\nMonoBehaviour:\n  rows:\n  - [{fileID: 3}]\n");
+    const row = doc.body.get("rows").?.seq[0];
+    try testing.expect(row.* == .seq);
+    try testing.expectEqual(3, row.seq[0].ref.file_id);
 }

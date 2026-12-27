@@ -114,7 +114,12 @@ fn buildWithOptions(
         try merge_planner.buildSemanticForReview(arena, parsed_base, parsed_ours, parsed_theirs, context)
     else
         try merge_planner.buildSemanticWithContext(arena, parsed_base, parsed_ours, parsed_theirs, context);
-    try verifyTheirsCoverage(arena, parsed_base, parsed_ours, parsed_theirs, context);
+    if (!std.mem.eql(u8, parsed_ours.bytes, parsed_theirs.bytes)) {
+        try verifyCoverage(arena, parsed_base, parsed_theirs, context.base, context.theirs, context.require_script_schema, .incoming);
+        // Unresolved inputs may need a manual repair before replay is possible.
+        if (plan.unresolvedCount() == 0)
+            try verifyCoverage(arena, parsed_base, parsed_ours, context.base, context.ours, context.require_script_schema, .local);
+    }
     try verifyOursDocumentCoverage(&plan);
     const partial = try merge_apply.applyValidated(arena, &plan, null, null);
     return .{
@@ -148,23 +153,41 @@ fn fileContent(bytes: []const u8) []const u8 {
     return std.mem.cutSuffix(u8, body, "\r\n") orelse std.mem.cutSuffix(u8, body, "\n") orelse body;
 }
 
-fn verifyTheirsCoverage(
+fn verifyCoverage(
     arena: std.mem.Allocator,
     base: source.ParsedFile,
-    ours: source.ParsedFile,
-    theirs: source.ParsedFile,
-    context: @import("merge_context.zig").Context,
+    side: source.ParsedFile,
+    base_context: @import("merge_context.zig").Snapshot,
+    side_context: @import("merge_context.zig").Snapshot,
+    require_script_schema: bool,
+    mode: enum { local, incoming },
 ) Error!void {
-    if (std.mem.eql(u8, ours.bytes, theirs.bytes)) return;
-
-    var replay = try merge_planner.buildSemanticWithContext(arena, base, base, theirs, .{ .base = context.base, .ours = context.base, .theirs = context.theirs, .output = context.theirs, .require_script_schema = context.require_script_schema });
-    // Coverage checks reachability of Theirs bytes, including explicit context choices.
+    if (std.mem.eql(u8, base.bytes, side.bytes)) return;
+    var replay = try merge_planner.buildSemanticWithContext(arena, base, base, side, .{
+        .base = base_context,
+        .ours = base_context,
+        .theirs = side_context,
+        .output = side_context,
+        .require_script_schema = require_script_schema,
+    });
     for (replay.operations) |*operation| {
         if (operation.collection != null and operation.resolution == .unresolved) operation.resolution = .{ .take = .theirs };
     }
     if (replay.unresolvedCount() != 0) return error.UnsupportedStructure;
     const replayed = try merge_apply.applyResolved(arena, &replay, false);
-    if (!std.mem.eql(u8, fileContent(replayed), fileContent(theirs.bytes))) return error.UnsupportedStructure;
+    if (std.mem.eql(u8, fileContent(replayed), fileContent(side.bytes))) return;
+    // Incoming text has to be carried across by the patch. Local comments and
+    // gaps already live in the destination, so compare actual document values.
+    if (mode == .incoming) return error.UnsupportedStructure;
+    const parsed = try merge_planner.parseMergeSide(arena, replayed);
+    if (parsed.documents.len != side.documents.len) return error.UnsupportedStructure;
+    const identity = @import("merge_identity.zig");
+    const index = try identity.Index.init(arena, parsed);
+    for (side.documents) |doc| {
+        const other = index.document(identity.documentId(doc)) orelse return error.UnsupportedStructure;
+        if (doc.stripped != other.stripped or
+            !std.mem.eql(u8, doc.type_name, other.type_name) or !model.Node.eql(doc.body, other.body)) return error.UnsupportedStructure;
+    }
 }
 
 fn verifyOursDocumentCoverage(plan: *const MergePlan) Error!void {
@@ -567,9 +590,10 @@ test "review required paths preserve literal map keys" {
     const operation = for (built.plan.operations) |*candidate| {
         if (candidate.review != null) break candidate;
     } else return error.TestExpectedEqual;
+    // The quotes belong to the YAML token. Dots and brackets belong to one key.
     var found_literal = false;
     for (operation.review.?.required_paths) |path| {
-        if (path.len == 1 and path[0] == .key and std.mem.eql(u8, path[0].key, "'literal.a[0]'")) found_literal = true;
+        if (path.len == 1 and path[0] == .key and std.mem.eql(u8, path[0].key, "literal.a[0]")) found_literal = true;
     }
     try testing.expect(found_literal);
 }
@@ -2014,4 +2038,134 @@ test "merge keeps a single BOM when the first document changes" {
     try testing.expectEqualStrings(bom ++ first ++ new, try finish(arena, &added.plan));
     const removed = try build(arena, bom ++ first ++ old, bom ++ first ++ new, bom ++ old);
     try testing.expectEqualStrings(bom ++ new, try finish(arena, &removed.plan));
+}
+
+test "quoted Unity keys and block references cannot bypass local target checks" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  target: ";
+    const child = "--- !u!114 &2\nMonoBehaviour:\n  name: Target\n";
+    // The new link and the deletion are valid separately, but not in the same file.
+    const escaped = header ++ "{\"file\\u0049D\": 0}\n";
+    try testing.expectError(error.InvalidMerge, build(arena, escaped ++ child, header ++ "{\"file\\u0049D\": 2}\n" ++ child, escaped));
+    const block = header ++ "\n    fileID: 0\n";
+    try testing.expectError(error.InvalidMerge, build(arena, block ++ child, header ++ "\n    fileID: 2\n" ++ child, block));
+    const list = header ++ "\n  - 'fileID': 0\n";
+    try testing.expectError(error.InvalidMerge, build(arena, list ++ child, header ++ "\n  - 'fileID': 2\n" ++ child, list));
+    const base = header ++ "{fileID: 0}\n";
+    try validation.validate(arena, header ++ "{fileID: 0, guid: 00000000000000000000000000000000, type: 3}\n");
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "{fileID: 0_0}\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "\n    fileID: 0_0\n"));
+    const unknown = header ++ "{fileID: 2, guid: 00000000000000000000000000000000, type: 3}\n";
+    try testing.expectError(error.MalformedInput, build(arena, unknown ++ child, unknown ++ child, unknown));
+    // A different spelling must not create a second slot for a single field.
+    const repeated = header ++ "{fileID: 0}\n  'target': {fileID: 2}\n";
+    try testing.expectError(error.MalformedInput, build(arena, base, repeated, base));
+}
+
+test "a merge cannot publish binary or invalid UTF-8 data under a text header" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // The Git binary probe only inspects the first 8000 bytes. Manual edits can
+    // also introduce invalid bytes after the initial merge plan has been built.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  value: " ++ @as([8100]u8, @splat('a'));
+    const binary = prefix ++ "\x00\n";
+    const invalid = prefix ++ "\xff\n";
+    try testing.expectError(error.MalformedInput, buildForReview(arena, binary, binary, binary, .{}));
+    try testing.expectError(error.MalformedInput, build(arena, invalid, invalid, invalid));
+    try testing.expect(try validation.diagnose(arena, binary, "A.asset") != null);
+    try testing.expect(try validation.diagnose(arena, invalid, "A.asset") != null);
+}
+
+test "automatic and manual merges reject ambiguous document ownership" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // Two anchors cannot identify one document. The class tag and the root
+    // name must also agree before a property can be assigned to that class.
+    const original = "--- !u!114 &1\nMonoBehaviour:\n  name: Hero\n";
+    const anchors = "--- !u!114 &1 &2\nMonoBehaviour:\n  name: Hero\n";
+    const mismatch = "--- !u!114 &1\nTransform:\n  name: Hero\n";
+    try testing.expectError(error.MalformedInput, build(arena, original, anchors, original));
+    try testing.expectError(error.MalformedInput, buildForReview(arena, original, original, mismatch, .{}));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, mismatch));
+    // Unsupported YAML aliases cannot be treated as ordinary string values.
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, original ++ "  link: *1\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, original ++ "  a: old\r  b: 4\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, original ++ "%  target: {fileID: 2}\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, original ++ "  target:{fileID: 2}\n"));
+    try validation.validate(arena, original ++ "  label: '*1'\n");
+}
+
+test "a format-only array edit survives an independent field edit in either direction" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  values: ";
+    const base = prefix ++ "[1, 2, 3]\n  name: Old\n";
+    const compact = prefix ++ "[1,2,3]\n  name: Old\n";
+    const renamed = prefix ++ "[1, 2, 3]\n  name: New\n";
+    // The items are equal, but rebuilding them would discard the edited separators.
+    const expected = prefix ++ "[1,2,3]\n  name: New\n";
+    const forward = try build(arena, base, compact, renamed);
+    try testing.expectEqualStrings(expected, try finish(arena, &forward.plan));
+    const reverse = try build(arena, base, renamed, compact);
+    try testing.expectEqualStrings(expected, try finish(arena, &reverse.plan));
+}
+
+test "a reference and a compound value keep the spelling from the edited side" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n";
+    const original = header ++ "  object: {fileID: 0}\n  point: {x: 1, y: 2}\n";
+    const compact = header ++ "  object: {fileID: 0 }\n  point: {x: 1,y: 2}\n";
+    // Parsed values alone cannot distinguish the edited input from the base.
+    const base = original ++ "  speed: 1\n";
+    const ours = compact ++ "  speed: 1\n";
+    const theirs = original ++ "  speed: 2\n";
+    const built = try build(arena, base, ours, theirs);
+    try testing.expectEqualStrings(compact ++ "  speed: 2\n", try finish(arena, &built.plan));
+}
+
+test "independent scalar edits either preserve every value or block saving" {
+    // Each digit is one field. Three values allow both sides to diverge from
+    // the base and each other. This oracle reads neither plans nor YAML nodes.
+    const Input = struct {
+        fn document(arena: std.mem.Allocator, values: [3]u8) ![]const u8 {
+            return std.fmt.allocPrint(arena, "--- !u!114 &1\nMonoBehaviour:\n  score: {d}\n  rank: {d}\n  speed: {d}\n", .{ values[0], values[1], values[2] });
+        }
+
+        fn select(base: u8, ours: u8, theirs: u8) ?u8 {
+            if (ours == base) return theirs;
+            if (theirs == base or ours == theirs) return ours;
+            return null;
+        }
+    };
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var inputs: [27][3]u8 = undefined;
+    for (&inputs, 0..) |*input, i| {
+        const n: u8 = @intCast(i);
+        input.* = .{ n / 9, n / 3 % 3, n % 3 };
+    }
+    for (inputs) |base| {
+        for (inputs) |ours| {
+            for (inputs) |theirs| {
+                defer _ = memory.reset(.retain_capacity);
+                const built = try build(arena, try Input.document(arena, base), try Input.document(arena, ours), try Input.document(arena, theirs));
+                var expected: [3]u8 = undefined;
+                for (base, ours, theirs, &expected) |old, left, right, *value| {
+                    value.* = Input.select(old, left, right) orelse {
+                        try testing.expect(built.plan.unresolvedCount() > 0);
+                        try testing.expectError(error.InvalidResolution, finish(arena, &built.plan));
+                        break;
+                    };
+                } else try testing.expectEqualStrings(try Input.document(arena, expected), try finish(arena, &built.plan));
+            }
+        }
+    }
 }

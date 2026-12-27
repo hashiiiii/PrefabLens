@@ -15,6 +15,9 @@ const ComponentDiff = model.ComponentDiff;
 const ObjectDiff = model.ObjectDiff;
 const Index = tree_chain.Index;
 
+// Later passes render this tree recursively, including any grafted source prefabs.
+pub const max_hierarchy_depth = 256;
+
 // Pick up the m_Name override as the instance name.
 fn instanceName(idx: *Index, pi_id: i64) []const u8 {
     return tree_chain.modificationValue(idx, pi_id, "m_Name") orelse "";
@@ -144,11 +147,16 @@ pub fn build(arena: std.mem.Allocator, fd: diffmod.FlatDiff) !model.DiffResult {
 
     // Materialize recursively, pruning unchanged subtrees with no changed descendants.
     var roots: std.ArrayList(ObjectDiff) = .empty;
+    var visited: usize = 0;
     for (roots_ids.items) |rid| {
-        if (try materialize(arena, &obj_by_id, &children_of, rid)) |node| {
+        if (try materialize(arena, &obj_by_id, &children_of, rid, 0, &visited)) |node| {
             try roots.append(arena, node);
         }
     }
+
+    // Each unique object has at most one parent. A component with a cycle
+    // has no root, so pruning it would hide every change in that component.
+    if (visited != obj_by_id.count()) return error.CyclicHierarchy;
 
     return .{
         .roots = try roots.toOwnedSlice(arena),
@@ -184,12 +192,16 @@ fn materialize(
     obj_by_id: *std.AutoHashMap(i64, ObjectDiff),
     children_of: *std.AutoHashMap(i64, std.ArrayList(i64)),
     go_id: i64,
-) std.mem.Allocator.Error!?ObjectDiff {
+    depth: usize,
+    visited: *usize,
+) !?ObjectDiff {
+    if (depth >= max_hierarchy_depth) return error.NestingTooDeep;
+    visited.* += 1;
     var self = obj_by_id.get(go_id).?;
     var kept_children: std.ArrayList(ObjectDiff) = .empty;
     if (children_of.get(go_id)) |kids| {
         for (kids.items) |cid| {
-            if (try materialize(arena, obj_by_id, children_of, cid)) |child| {
+            if (try materialize(arena, obj_by_id, children_of, cid, depth + 1, visited)) |child| {
                 try kept_children.append(arena, child);
             }
         }
@@ -439,4 +451,28 @@ test "tree: component whose m_GameObject resolves to a non-GameObject document b
     try testing.expectEqual(@as(usize, 1), res.loose.len);
     try testing.expectEqual(@as(i64, 7), res.loose[0].file_id);
     try testing.expectEqual(model.Status.modified, res.loose[0].status);
+}
+
+test "diff: a parent cycle cannot make a changed object disappear" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    // Neither object can be reached from a root, even when the name changes.
+    const pair =
+        "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n" ++
+        "--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 4}\n" ++
+        "--- !u!224 &4\nRectTransform:\n  m_GameObject: {fileID: 3}\n  m_Father: {fileID: 2}\n" ++
+        "--- !u!1 &3\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  m_Name: ";
+    try testing.expectError(error.CyclicHierarchy, root.diffBytes(memory.allocator(), pair ++ "A\n", pair ++ "B\n"));
+}
+
+test "diff: a deep transform chain fails before recursive rendering" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    // A flat YAML file can describe a hierarchy far deeper than its indentation.
+    var scene = std.Io.Writer.Allocating.init(memory.allocator());
+    for (0..512) |i| {
+        try scene.writer.print("--- !u!1 &{d}\nGameObject:\n  m_Component:\n  - component: {{fileID: {d}}}\n", .{ i * 2 + 1, i * 2 + 2 });
+        try scene.writer.print("--- !u!4 &{d}\nTransform:\n  m_GameObject: {{fileID: {d}}}\n  m_Father: {{fileID: {d}}}\n", .{ i * 2 + 2, i * 2 + 1, i * 2 });
+    }
+    try testing.expectError(error.NestingTooDeep, root.diffBytes(memory.allocator(), "", scene.written()));
 }

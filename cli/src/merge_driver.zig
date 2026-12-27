@@ -31,13 +31,13 @@ pub fn runWithGit(
         return merge_io.reportFailure(stderr, args.path);
     const theirs = merge_io.readLimited(io, arena, args.theirs) catch
         return merge_io.reportFailure(stderr, args.path);
-    const unity = !merge_fallback.isBinary(base) and
-        !merge_fallback.isBinary(original) and
-        !merge_fallback.isBinary(theirs) and
-        (base.len == 0 or core.isUnityYaml(base)) and
-        (original.len == 0 or core.isUnityYaml(original)) and
-        (theirs.len == 0 or core.isUnityYaml(theirs));
-    if (unity) {
+    var any_unity = false;
+    var all_unity = true;
+    for ([_][]const u8{ base, original, theirs }) |bytes| {
+        if (bytes.len == 0) continue;
+        if (core.isUnityYaml(bytes)) any_unity = true else all_unity = false;
+    }
+    if (all_unity) {
         const context = if (git) |repository|
             inputContext(repository, args.path, .{ .base = base, .ours = original, .theirs = theirs }) catch |err| switch (err) {
                 error.OutOfMemory => return merge_io.reportFailure(stderr, args.path),
@@ -65,7 +65,10 @@ pub fn runWithGit(
             }
         }
     }
-    const fallback = merge_fallback.build(io, arena, args, base, original, theirs, unity) catch
+    // A mixed-format merge can select an unchanged side's counterpart,
+    // but a clean text merge is not proof that two edits are compatible.
+    const divergent = !std.mem.eql(u8, original, theirs) and !std.mem.eql(u8, base, original) and !std.mem.eql(u8, base, theirs);
+    const fallback = merge_fallback.build(io, arena, args, base, original, theirs, all_unity or (any_unity and divergent)) catch
         return merge_io.reportFailure(stderr, args.path);
     atomic_file.replace(io, arena, args.ours_output, original, fallback.bytes) catch
         return merge_io.reportFailure(stderr, args.path);
@@ -150,6 +153,27 @@ test "merge driver: falls back to native merging for non-Unity text and binary" 
     const binary_ours = "--- !u!114 &1\nMonoBehaviour:\n  m_Left: 2\n  m_Right: 1\n  m_Binary: a\x00b\n";
     const binary_theirs = "--- !u!114 &1\nMonoBehaviour:\n  m_Left: 1\n  m_Right: 3\n  m_Binary: a\x00b\n";
     try runDriverCase(binary_base, binary_ours, binary_theirs, binary_ours, 1);
+    // A binary fallback must not override a failed Unity validation.
+    try runDriverCase(binary_base, binary_base, binary_theirs, binary_base, 1);
+}
+
+test "merge driver: a YAML preamble cannot bypass local reference validation" {
+    // Git can merge the two hunks without noticing that the new target was deleted.
+    const header = "\xef\xbb\xbf# Generated asset\n" ++ @as([512]u8, @splat(32)) ++ "\n--- !u!114 &1\nMonoBehaviour:\n  target: ";
+    const fields = "\n  name: One\n  other: 1\n";
+    const child = "--- !u!114 &2\nMonoBehaviour:\n  name: Two\n";
+    const theirs = header ++ "{fileID: 0}" ++ fields;
+    const ours = header ++ "{fileID: 2}" ++ fields ++ child;
+    try runDriverCase(theirs ++ child, ours, theirs, "<<<<<<< ours\n" ++ ours ++ "=======\n" ++ theirs ++ ">>>>>>> theirs\n", 1);
+}
+
+test "merge driver: an unrecognized side cannot authorize a clean text merge of a Unity asset" {
+    // A partial rewrite can remove just the header while the other side edits the body.
+    const header = "--- !u!114 &1\n";
+    const body = "MonoBehaviour:\n  name: One\n  other: 1\n  value: ";
+    const theirs = body ++ "1\n";
+    const ours = header ++ body ++ "2\n";
+    try runDriverCase(header ++ theirs, ours, theirs, "<<<<<<< ours\n" ++ ours ++ "=======\n" ++ theirs ++ ">>>>>>> theirs\n", 1);
 }
 
 test "merge driver: writes automatic results and marker fallback" {

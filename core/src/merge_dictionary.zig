@@ -259,7 +259,7 @@ pub fn mergeOrder(arena: std.mem.Allocator, base: []const Entry, ours: []const E
         // simultaneous structural edits to review, as for ordered arrays.
         if (index.count() > 1000) return null;
         const order = try @import("merge_order.zig").merge(arena, original, left, right);
-        if (order.conflicts.len != 0) return null;
+        if (order.conflicted) return null;
         break :blk order.items;
     };
     const keys = try arena.alloc(*const model.Node, selected.len);

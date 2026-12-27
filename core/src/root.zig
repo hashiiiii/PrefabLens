@@ -23,7 +23,7 @@ pub const Assets = prefab.Assets;
 pub const displayPropertyPath = inspector.displayPath;
 pub const isHiddenPropertyPath = inspector.isHidden;
 pub const isUnityYaml = parser.isUnityYaml;
-pub const DiffError = parser.Error;
+pub const DiffError = parser.ReadError || error{ DuplicateFileId, CyclicHierarchy, ExpansionTooLarge };
 pub const JsonError = DiffError || std.Io.Writer.Error;
 const no_assets: Assets = .empty;
 
@@ -95,4 +95,33 @@ test {
     _ = @import("fixture_test.zig");
     _ = @import("yaml_scalar.zig");
     _ = @import("merge_dictionary.zig");
+}
+
+test "a diff cannot emit invalid JSON text from a changed asset" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  field: ";
+    // Consumers cannot distinguish an unreadable report from a missing change.
+    try std.testing.expectError(error.InvalidText, diffToJson(memory.allocator(), header ++ "before\n", header ++ "bad\xff\n"));
+    try std.testing.expectError(error.InvalidText, diffToJson(memory.allocator(), header ++ "bad\x00\n", header ++ "after\n"));
+}
+
+test "a second spelling of a field cannot disappear from the JSON diff" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const before = "--- !u!114 &1\nMonoBehaviour:\n  score: 1\n";
+    // Matching only the first score would incorrectly report an empty diff.
+    try std.testing.expectError(error.DuplicateKey, diffToJson(memory.allocator(), before, before ++ "  'score': 2\n"));
+}
+
+test "a user record with a fileID field still shows its other changes" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    // A serialized record can use the same name as a Unity reference. Treating
+    // the entire record as a pointer would silently discard the score field.
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  record:\n    fileID: 2\n    score: ";
+    const result = try diffBytes(memory.allocator(), header ++ "1\n", header ++ "2\n");
+    try std.testing.expectEqual(1, result.loose.len);
+    try std.testing.expectEqualStrings("Record.Score", result.loose[0].fields[0].path);
+    try std.testing.expectEqualStrings("2", result.loose[0].fields[0].after.?.scalar);
 }

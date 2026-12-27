@@ -1,5 +1,7 @@
 const std = @import("std");
 const core = @import("core");
+const command = @import("command.zig");
+const unity_path = @import("unity_path.zig");
 const strategy = @import("git_merge_strategy.zig");
 const session = @import("merge_session_context.zig");
 const revision = @import("merge_revision.zig");
@@ -167,8 +169,11 @@ pub const Candidate = struct {
         self.evidence_paths = schema_paths.items;
         const recheck = schema_paths.items.len != 0 and try self.schemaChanged();
         for (self.nodes.items) |*n| {
-            if (!assetPath(n.path) or (!n.changed and !recheck)) continue;
+            if ((!n.changed and !recheck) or !unity_path.isUnityPath(n.path)) continue;
             try self.inspect(n, false);
+            // Git can combine separate lines without invoking the driver. Even
+            // scalar changes can require one decision across multiple fields.
+            if (n.unity and n.changed and self.bothEdited(n.path)) n.relevant = true;
             // Source changes can invalidate even unchanged dependents, so their
             // semantic review must survive the changed-path filter.
             if (n.unity and recheck) n.changed = true;
@@ -184,6 +189,20 @@ pub const Candidate = struct {
             if (item.paths.len != 1 or (item.conflict != null and !std.mem.eql(u8, item.conflict.?.kind, "CONFLICT (contents)"))) continue;
             item.input_paths = try mapping.resolve(item.paths[0]);
         }
+    }
+
+    fn bothEdited(self: *const Candidate, path: []const u8) bool {
+        // Snapshots contain the bases, both heads and Git's tentative result.
+        const snapshots = self.snapshots.items;
+        const bases = snapshots[0 .. snapshots.len - 3];
+        const ours = snapshots[bases.len].get(path) orelse return false;
+        const theirs = snapshots[bases.len + 1].get(path) orelse return false;
+        if (!regular(ours.mode) or !regular(theirs.mode) or equalEntry(ours, theirs)) return false;
+        // Only Git has the virtual ancestor in a criss-cross merge. Keep its
+        // validated scalar result, but never treat a format change as scalar.
+        if (bases.len != 1) return !self.classifications.get(ours.oid).?.unity or !self.classifications.get(theirs.oid).?.unity;
+        const base = bases[0].get(path);
+        return !equalEntry(base, ours) and !equalEntry(base, theirs);
     }
 
     fn covered(self: *const Candidate, path: []const u8) bool {
@@ -347,7 +366,7 @@ pub const Candidate = struct {
             try stages.append(a, stage);
         };
         self.result.stages = stages.items;
-        const c: strategy.Conflict = .{ .paths = self.items.items[index].paths, .kind = "CONFLICT (contents)", .message = try std.fmt.allocPrint(a, "CONFLICT (semantic context): {s} {s}.\n", .{ path, if (self.inputPaths(path) == null) "has an unknown historical file relationship" else "needs a collection decision" }) };
+        const c: strategy.Conflict = .{ .paths = self.items.items[index].paths, .kind = "CONFLICT (contents)", .message = try std.fmt.allocPrint(a, "CONFLICT (semantic context): {s} {s}.\n", .{ path, if (self.inputPaths(path) == null) "has an unknown historical file relationship" else "needs a semantic review" }) };
         self.items.items[index].conflict = c;
         self.result.conflicts = try std.mem.concat(a, strategy.Conflict, &.{ self.result.conflicts, &.{c} });
         // Keep Git's accepted presentation when the historical relationship is unknown.
@@ -361,7 +380,7 @@ pub const Candidate = struct {
         var attribute_fields = std.mem.splitScalar(u8, attributes, 0);
         _ = attribute_fields.next();
         _ = attribute_fields.next();
-        const marker_size = std.fmt.parseInt(u31, attribute_fields.next() orelse "7", 10) catch 7;
+        const marker_size = std.fmt.parseInt(command.MarkerSize, attribute_fields.next() orelse "7", 10) catch 7;
         var presentation: std.Io.Writer.Allocating = .init(a);
         try marker(&presentation.writer, '<', marker_size, "ours", inputs.ours);
         if (std.mem.eql(u8, style, "diff3") or std.mem.eql(u8, style, "zdiff3")) try marker(&presentation.writer, '|', marker_size, "base", inputs.base);
@@ -432,10 +451,6 @@ fn pathUnder(path: []const u8, parent: []const u8) bool {
 fn regular(mode: []const u8) bool {
     return std.mem.eql(u8, mode, "100644") or std.mem.eql(u8, mode, "100755");
 }
-fn assetPath(path: []const u8) bool {
-    for ([_][]const u8{ ".prefab", ".unity", ".asset" }) |suffix| if (std.ascii.endsWithIgnoreCase(path, suffix)) return true;
-    return false;
-}
 fn schemaPath(path: []const u8) bool {
     for ([_][]const u8{ ".cs", ".cs.meta", ".asmdef", ".asmref", ".dll", ".rsp" }) |suffix| if (std.ascii.endsWithIgnoreCase(path, suffix)) return true;
     return false;
@@ -463,7 +478,7 @@ fn treeEntries(git: Git, tree: []const u8) !Snapshot {
     return .{ .tree = tree, .entries = entries.items, .paths = paths };
 }
 
-fn marker(writer: *std.Io.Writer, byte: u8, size: u31, label: []const u8, bytes: []const u8) !void {
+fn marker(writer: *std.Io.Writer, byte: u8, size: command.MarkerSize, label: []const u8, bytes: []const u8) !void {
     try writer.splatByteAll(byte, if (size == 0) 7 else size);
     if (label.len != 0) try writer.print(" {s}", .{label});
     try writer.writeByte('\n');

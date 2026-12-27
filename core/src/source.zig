@@ -21,6 +21,7 @@ pub const DocumentSpan = struct {
 };
 pub const LineEnding = enum { lf, crlf };
 pub const Diagnostic = enum {
+    invalid_text,
     invalid_document_header,
     missing_type_name,
     invalid_map_entry,

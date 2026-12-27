@@ -114,8 +114,8 @@ fn validateFlowNode(arena: std.mem.Allocator, parsed: source.ParsedFile, node: *
         .ref => {},
         .seq => |items| for (items) |item| try validateFlowNode(arena, parsed, item),
         .map => |entries| for (entries) |entry| {
-            try validatePlain(entry.key, true);
-            if (entry.key[0] == '"' or entry.key[0] == '\'') _ = try decodeScalar(arena, entry.key);
+            const span = parsed.entry_spans.get(entry.value) orelse return error.InvalidValue;
+            try validatePlain(span.key.bytes(parsed.bytes), true);
             try validateFlowNode(arena, parsed, entry.value);
         },
     }
@@ -152,10 +152,7 @@ fn appendFlow(arena: std.mem.Allocator, output: *std.ArrayList(u8), node: *const
             try output.append(arena, '{');
             for (entries, 0..) |entry, i| {
                 if (i != 0) try output.appendSlice(arena, ", ");
-                // Entry keys retain their encoded source token, unlike scalar values.
-                try validatePlain(entry.key, true);
-                if (entry.key[0] == '"' or entry.key[0] == '\'') _ = try decodeScalar(arena, entry.key);
-                try output.appendSlice(arena, entry.key);
+                try appendScalar(arena, output, entry.key);
                 try output.appendSlice(arena, ": ");
                 try appendFlow(arena, output, entry.value, depth + 1);
             }
@@ -263,9 +260,7 @@ fn appendReconstructedItem(
             if (i != 0) {
                 try output.appendNTimes(arena, ' ', indent + 2);
             }
-            try validatePlain(entry.key, true);
-            if (entry.key[0] == '"' or entry.key[0] == '\'') _ = try decodeScalar(arena, entry.key);
-            try output.appendSlice(arena, entry.key);
+            try appendScalar(arena, output, entry.key);
             try output.appendSlice(arena, ": ");
             try appendFlow(arena, output, entry.value, 0);
             try output.appendSlice(arena, ending);

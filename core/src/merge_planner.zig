@@ -1384,7 +1384,13 @@ fn collectField(
     if (same_comment and unchanged_ours and unchanged_theirs) return;
 
     // A token-only decision can discard an edit to the rest of the same line.
-    const decision: Decision = if (same_comment) decide(nodes.base, nodes.ours, nodes.theirs) else blk: {
+    const decision: Decision = if (same_comment) blk: {
+        // A semantic comparison alone would take Theirs even when only Ours
+        // changed the spelling of a reference, string or compound value.
+        if (unchanged_theirs) break :blk .ours;
+        if (unchanged_ours) break :blk .theirs;
+        break :blk decide(nodes.base, nodes.ours, nodes.theirs);
+    } else blk: {
         const original = base_file.entryComment(nodes.base);
         if (unchanged_ours and std.mem.eql(u8, original, ours_comment)) break :blk .theirs;
         if (unchanged_theirs and std.mem.eql(u8, original, theirs_comment)) break :blk .ours;
@@ -1650,7 +1656,7 @@ fn collectSequence(
     const ours_ids = try presentIds(arena, items.ours, selection);
     const theirs_ids = try presentIds(arena, items.theirs, selection);
     const order = try merge_order.merge(arena, base_ids, ours_ids, theirs_ids);
-    if (order.conflicts.len != 0) {
+    if (order.conflicted) {
         order_has_conflict = true;
         if (!isPrefabSequenceKind(kind)) sequence_has_conflict = true;
     }

@@ -68,9 +68,19 @@ fn readFile(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]u8 {
 /// Writes the report under `dir` with a collision-resistant name and
 /// returns the full path.
 pub fn writeReportFile(io: std.Io, arena: std.mem.Allocator, dir: []const u8, name_stem: []const u8, html: []const u8) ![]const u8 {
-    const millis: u64 = @intCast(std.Io.Clock.now(.real, io).toMilliseconds());
-    const path = try std.fmt.allocPrint(arena, "{s}/prefablens-{s}-{d}.html", .{ dir, name_stem, millis });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = html });
+    // Two reports for one asset may finish in the same millisecond. A report
+    // can also contain private project data on a shared temporary volume.
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const path = try std.fmt.allocPrint(arena, "{s}/prefablens-{s}-{x}.html", .{ dir, name_stem, std.mem.readInt(u64, &nonce, .little) });
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, path, .{
+        .exclusive = true,
+        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+    });
+    errdefer cwd.deleteFile(io, path) catch {};
+    defer file.close(io);
+    try file.writeStreamingAll(io, html);
     return path;
 }
 
@@ -373,7 +383,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, args: []const []const u8, stdou
     if (!opt.no_project and search == null and opt.target == .git)
         search = resolve.Search.init(io, arena, repo_dir, .git_default) catch null;
     prepareReports(io, arena, if (search) |*s| s else null, project_root, diffs, opt.format) catch |err| switch (err) {
-        error.NestingTooDeep => return diffError(stderr, err),
+        error.NestingTooDeep, error.InvalidText, error.DuplicateKey, error.DuplicateFileId, error.CyclicHierarchy, error.ExpansionTooLarge => return diffError(stderr, err),
         error.OutOfMemory, error.Canceled => return err,
         else => if (opt.project_root != null) {
             try stderr.print("error: cannot read project directory '{s}'\n", .{project_root});
@@ -416,9 +426,15 @@ fn wantedGuids(arena: std.mem.Allocator, diffs: []const NamedDiff, scope: enum {
 /// bug report, and a polite message would only hide it. The `try
 /// stderr.print` paths follow the same rule for write failures.
 fn diffError(stderr: *std.Io.Writer, err: anyerror) !u8 {
-    if (err == error.NestingTooDeep) {
-        try stderr.writeAll("error: input nested too deeply\n");
-        return 1;
-    }
-    return err;
+    const message = switch (err) {
+        error.NestingTooDeep => "input nested too deeply",
+        error.InvalidText => "expected UTF-8 text without NUL bytes",
+        error.DuplicateKey => "duplicate YAML key",
+        error.DuplicateFileId => "duplicate Unity file ID",
+        error.CyclicHierarchy => "cycle in the Unity hierarchy",
+        error.ExpansionTooLarge => "prefab expansion exceeds the diff limit; retry with --no-project",
+        else => return err,
+    };
+    try stderr.print("error: {s}\n", .{message});
+    return 1;
 }

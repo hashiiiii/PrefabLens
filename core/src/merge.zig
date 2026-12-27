@@ -2196,6 +2196,10 @@ test "merge rejects ambiguous YAML separators before applying either side" {
     try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items: {a?: 1}\n"));
     try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items: {fil:ID: 0}\n"));
     try testing.expectError(error.InvalidMerge, validation.validate(arena, "--- !u!112 &1\n'Example:\n  a: 1\n"));
+    // Unity emits a space even for empty strings. Without it, a comma
+    // immediately after the colon is ambiguous to other YAML readers.
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  offset: {x: 1, y:, z: 3}\n"));
+    try validation.validate(arena, header ++ "  type: {class: Item, ns: , asm: Assembly-CSharp}\n");
     // A continuation belongs to the key's column, not a fixed distance from the dash.
     try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items:\n  -  key: 1\n    value: 2\n"));
     try validation.validate(arena, header ++ "  items:\n  -  key: 1\n     value: [':b', '#a', ',', 'x? y']\n");
@@ -2218,4 +2222,19 @@ test "clearing a dictionary keeps independent insertions in either direction" {
     try testing.expectEqualStrings(header ++ " [{key: B, value: 2}]\n", try finish(arena, &reverse.plan));
     const commented = try build(arena, header ++ original, extended, header ++ " [] # reset\n");
     try testing.expectError(error.InvalidResolution, finish(arena, &commented.plan));
+}
+
+test "a merge rejects headers that make Unity drop a component" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const body = "\nMonoBehaviour:\n  score: 3\n";
+    const original = "--- !u!114 &1" ++ body;
+    // Unity accepts negative anchors, but its header reader does not accept
+    // a leading plus or extra spaces between tokens, even for the same IDs.
+    try validation.validate(arena, "--- !u!114 &-1" ++ body);
+    try testing.expectError(error.MalformedInput, build(arena, original, "--- !u!114 &+1" ++ body, original));
+    try testing.expectError(error.MalformedInput, buildForReview(arena, original, original, "--- !u!+114 &1" ++ body, .{}));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, "---  !u!114 &1" ++ body));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, "--- !u!114  &1" ++ body));
 }

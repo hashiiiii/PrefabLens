@@ -787,10 +787,11 @@ fn parseDocument(p: *Parser) Error!Document {
     const file_id = std.fmt.parseInt(i64, anchor, 10) catch 0;
     const suffix = toks.next();
     const stripped = suffix != null and std.mem.eql(u8, suffix.?, "stripped");
-    // A second anchor or a misspelled tag must not silently change which
-    // document owns a field. File ID zero is reserved for a null reference.
+    // Unity reads the header more strictly than a fileID field. Extra spaces
+    // or a leading plus can make it skip the entire component on import.
     if (header.indent != 0 or !std.mem.eql(u8, marker, "---") or class_id == 0 or file_id == 0 or
-        std.mem.indexOfScalar(u8, class, '_') != null or std.mem.indexOfScalar(u8, anchor, '_') != null or
+        std.mem.indexOfAny(u8, class, "_+") != null or std.mem.indexOfAny(u8, anchor, "_+") != null or
+        std.mem.indexOf(u8, std.mem.trimEnd(u8, header.text, " "), "  ") != null or
         (suffix != null and !stripped) or toks.next() != null)
         try p.diagnostics.append(p.arena, .invalid_document_header);
 
@@ -1157,6 +1158,7 @@ fn parseFlow(p: *Parser, s: []const u8, depth: usize) Error!*Node {
             try p.diagnostics.append(arena, .invalid_flow_value);
             continue;
         }
+        if (std.mem.endsWith(u8, part, ":")) try p.diagnostics.append(arena, .invalid_flow_value);
         const value = try parseValue(p, kv.value, depth + 1, .flow);
         try putEntrySpan(p, value, kv, spanForSlice(p.source_bytes, part), .invalid_flow_value);
         try appendEntry(p, &entries, kv.key, value, .flow);

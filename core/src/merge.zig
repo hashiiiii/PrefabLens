@@ -1623,6 +1623,26 @@ test "a scalar at EOF preserves the selected line without joining the next docum
     try testing.expectEqualStrings(changed ++ "\n" ++ added, try finish(arena, &result.plan));
 }
 
+test "dictionary insertions at the same position keep a stable key order" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  items: ";
+    const base = prefix ++ "[{key: z, value: 0}]\n";
+    const a = prefix ++ "[{key: z, value: 0}, {key: a, value: 1}]\n";
+    const b = prefix ++ "[{key: z, value: 0}, {key: b, value: 2}]\n";
+    // Only the new keys tie. Their position after z must take precedence over key order.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        const result = try build(arena, base, ours, theirs);
+        const parsed = try merge_planner.parseMergeSide(arena, try finish(arena, &result.plan));
+        const items = parsed.documents[0].body.get("items").?.seq;
+        try testing.expectEqual(@as(usize, 3), items.len);
+        try testing.expectEqualStrings("z", items[0].get("key").?.scalar);
+        try testing.expectEqualStrings("a", items[1].get("key").?.scalar);
+        try testing.expectEqualStrings("b", items[2].get("key").?.scalar);
+    }
+}
+
 test "a shared dictionary insertion cannot silently move across its anchor" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);
     defer memory.deinit();

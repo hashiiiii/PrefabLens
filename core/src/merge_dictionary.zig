@@ -184,44 +184,46 @@ pub fn validResult(selected: *const model.Node, shape: Shape) bool {
     return actual == .shape and actual.shape == shape;
 }
 
-// Key equality includes maps and object references. A display path like
-// "[key]" is not unique, so use a local index for each distinct key.
-const KeyIndex = struct {
-    keys: std.ArrayList(*const model.Node) = .empty,
+const KeyIndex = std.StringArrayHashMapUnmanaged(*const model.Node);
 
-    fn ids(self: *KeyIndex, arena: std.mem.Allocator, source: []const Entry) std.mem.Allocator.Error![]const []const u8 {
-        const result = try arena.alloc([]const u8, source.len);
-        const ranks = try arena.alloc(usize, source.len);
-        for (source, ranks, result) |entry, *rank, *id| {
-            rank.* = for (self.keys.items, 0..) |previous, i| {
-                if (model.Node.eql(entry.key, previous)) break i;
-            } else blk: {
-                try self.keys.append(arena, entry.key);
-                break :blk self.keys.items.len - 1;
+fn keyIds(arena: std.mem.Allocator, index: *KeyIndex, source: []const Entry) std.mem.Allocator.Error!?[]const []const u8 {
+    const result = try arena.alloc([]const u8, source.len);
+    for (source, result) |entry, *id| {
+        // Equivalent map keys can list their fields in different orders.
+        id.* = for (index.values(), index.keys()) |previous, known| {
+            if (model.Node.eql(entry.key, previous)) break known;
+        } else blk: {
+            // The order solver breaks insertion ties by ID. Neither discovery
+            // order nor a display path like "[key]" identifies the key reliably.
+            const key = @import("merge_yaml.zig").flow(arena, entry.key) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
             };
-            id.* = std.mem.asBytes(rank);
-        }
-        return result;
+            if (index.contains(key)) return null;
+            try index.put(arena, key, entry.key);
+            break :blk key;
+        };
     }
-};
+    return result;
+}
 
 pub fn mergeOrder(arena: std.mem.Allocator, base: []const Entry, ours: []const Entry, theirs: []const Entry) std.mem.Allocator.Error!?[]const *const model.Node {
     if (sharedOrderChanged(ours, base) and sharedOrderChanged(theirs, base) and sharedOrderChanged(ours, theirs)) return null;
-    var index: KeyIndex = .{};
-    const original = try index.ids(arena, base);
-    const left = try index.ids(arena, ours);
-    const right = try index.ids(arena, theirs);
+    var index: KeyIndex = .empty;
+    const original = try keyIds(arena, &index, base) orelse return null;
+    const left = try keyIds(arena, &index, ours) orelse return null;
+    const right = try keyIds(arena, &index, theirs) orelse return null;
     // Avoid building the pair graph when only values changed on one side.
-    const selected = if (sameKeys(left, right)) right else if (sameKeys(original, left) and right.len == index.keys.items.len) right else if (sameKeys(original, right) and left.len == index.keys.items.len) left else blk: {
+    const selected = if (sameKeys(left, right)) right else if (sameKeys(original, left) and right.len == index.count()) right else if (sameKeys(original, right) and left.len == index.count()) left else blk: {
         // The order solver builds a dense graph. Beyond this point leave
         // simultaneous structural edits to review, as for ordered arrays.
-        if (index.keys.items.len > 1000) return null;
+        if (index.count() > 1000) return null;
         const order = try @import("merge_order.zig").merge(arena, original, left, right);
         if (order.conflicts.len != 0) return null;
         break :blk order.items;
     };
     const keys = try arena.alloc(*const model.Node, selected.len);
-    for (selected, keys) |id, *key| key.* = index.keys.items[std.mem.bytesToValue(usize, id)];
+    for (selected, keys) |id, *key| key.* = index.get(id).?;
     return keys;
 }
 

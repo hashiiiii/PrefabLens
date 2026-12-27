@@ -172,8 +172,8 @@ const Builder = struct {
                     };
                     const label = if (operation.group) |group| switch (group) {
                         .rotation => "Rotation (all axes)",
-                        .clipping => "Camera clip planes",
-                        .axes => |path| try core.displayPropertyPath(self.arena, path),
+                        .range => |range| range.label,
+                        .axes, .listener => |path| try core.displayPropertyPath(self.arena, path),
                     } else try core.displayPropertyPath(self.arena, labeled_path);
                     try entry.value_ptr.append(self.arena, .{
                         .ordinal = ordinal,

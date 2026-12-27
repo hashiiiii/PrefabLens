@@ -71,7 +71,8 @@ pub fn applyPatches(
         // Several entries can share an offset. Only the emitted prefix tells us
         // whether the preceding entry (possibly another patch) ended its line.
         if (patch.line_ending) |ending| {
-            if (output.items.len != 0 and output.items[output.items.len - 1] != '\n') try output.appendSlice(arena, ending);
+            if (output.items.len != 0 and output.items[output.items.len - 1] != '\n' and
+                !std.mem.eql(u8, output.items, source.bom)) try output.appendSlice(arena, ending);
         }
         try output.appendSlice(arena, patch.replacement);
         cursor = patch.span.end;
@@ -86,6 +87,7 @@ pub fn applyPatches(
         }
     }
     try output.appendSlice(arena, original[cursor..]);
+    if (std.mem.eql(u8, output.items, source.bom)) return "";
     return output.toOwnedSlice(arena);
 }
 
@@ -103,7 +105,10 @@ pub fn applyValidated(arena: std.mem.Allocator, plan: *const merge_model.MergePl
     const patches = try resolvedPatches(arena, plan, path != null);
     const output = try applyPatches(arena, plan.ours.bytes, patches);
     const parsed = try parser.parseSpanned(arena, output);
-    try merge_validate.checkParsed(arena, parsed, path orelse "", diagnostic);
+    // The preview can still show the base document until the user chooses
+    // a replacement. Only a complete result has a final target type.
+    const inputs = if (plan.reference_inputs != null and path == null and plan.unresolvedCount() != 0) null else plan.reference_inputs;
+    try merge_validate.checkResult(arena, parsed, path orelse "", diagnostic, inputs);
     if (diagnostic) |d| d.* = .{ .message = "The output does not match the selected changes." };
     try Projection.verify(arena, plan.ours, patches, parsed);
     return output;

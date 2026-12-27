@@ -43,8 +43,9 @@ pub fn merge(
     for (all_items, 0..) |first, first_index| {
         for (all_items[first_index + 1 ..]) |second| {
             const base_order = pairOrder(base, first, second);
-            const ours_order = pairOrder(ours, first, second);
-            const theirs_order = pairOrder(theirs, first, second);
+            // A pending deletion does not express an order for the retained item.
+            const ours_order = pairOrder(ours, first, second) orelse base_order;
+            const theirs_order = pairOrder(theirs, first, second) orelse base_order;
             const selected = if (optionalOrderEqual(ours_order, theirs_order))
                 ours_order
             else if (optionalOrderEqual(ours_order, base_order))

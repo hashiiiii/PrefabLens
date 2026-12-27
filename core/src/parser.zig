@@ -606,7 +606,7 @@ fn tokenize(arena: std.mem.Allocator, source_bytes: []const u8, join_folded_line
         const raw_end = if (end > start and source_bytes[end - 1] == '\r') end - 1 else end;
         // Treat a leading UTF-8 BOM as metadata. Keep the original line span so
         // source patches still include the BOM and retain all original offsets.
-        const bom_len: usize = if (start == 0 and std.mem.startsWith(u8, source_bytes, "\xEF\xBB\xBF")) 3 else 0;
+        const bom_len: usize = if (start == 0 and std.mem.startsWith(u8, source_bytes, source_map.bom)) source_map.bom.len else 0;
         const raw_start = start + bom_len;
         const raw = source_bytes[raw_start..raw_end];
         var indent: usize = 0;
@@ -1341,7 +1341,7 @@ pub fn isUnityYaml(src: []const u8) bool {
     var head = src[0..@min(src.len, 512)];
     // Unity writes no BOM, but external tools may prepend one; parse() still
     // finds the documents, so the sniff must not disagree with it.
-    if (std.mem.startsWith(u8, head, "\xEF\xBB\xBF")) head = head[3..];
+    head = std.mem.cutPrefix(u8, head, source_map.bom) orelse head;
     var lines = std.mem.splitScalar(u8, head, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");

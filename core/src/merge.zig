@@ -98,9 +98,18 @@ fn buildWithOptions(
     context: @import("merge_context.zig").Context,
     review: bool,
 ) Error!BuildResult {
-    const parsed_base = try merge_planner.parseMergeSide(arena, base);
+    const ending = uniformLineEnding(ours);
+    const parsed_base = try merge_planner.parseMergeSide(arena, try matchLineEnding(arena, base, ending));
     const parsed_ours = try merge_planner.parseMergeSide(arena, ours);
-    const parsed_theirs = try merge_planner.parseMergeSide(arena, theirs);
+    const parsed_theirs = try merge_planner.parseMergeSide(arena, try matchLineEnding(arena, theirs, ending));
+    if (ours.len != 0) {
+        // A direct header can share the first line with the file signature.
+        // Patches may replace or move the document, but not the signature.
+        for ([_]source.ParsedFile{ parsed_base, parsed_ours, parsed_theirs }) |file| {
+            if (file.document_spans.len == 0 or file.document_spans[0].whole.start != 0) continue;
+            if (std.mem.startsWith(u8, file.bytes, source.bom)) file.document_spans[0].whole.start = source.bom.len;
+        }
+    }
     var plan = if (review)
         try merge_planner.buildSemanticForReview(arena, parsed_base, parsed_ours, parsed_theirs, context)
     else
@@ -112,6 +121,31 @@ fn buildWithOptions(
         .plan = plan,
         .partial = partial,
     };
+}
+
+// Match the working file before parsing so that spans and replacement text
+// always use the same offsets. Mixed endings and bare CRs stay byte-exact.
+fn uniformLineEnding(bytes: []const u8) ?[]const u8 {
+    const lf = std.mem.countScalar(u8, bytes, '\n');
+    if (lf == 0) return null;
+    const cr = std.mem.countScalar(u8, bytes, '\r');
+    if (cr == 0) return "\n";
+    if (cr == lf and std.mem.count(u8, bytes, "\r\n") == lf) return "\r\n";
+    return null;
+}
+
+fn matchLineEnding(arena: std.mem.Allocator, bytes: []const u8, ending: ?[]const u8) ![]const u8 {
+    const dest = ending orelse return bytes;
+    const original = uniformLineEnding(bytes) orelse return bytes;
+    if (std.mem.eql(u8, original, dest)) return bytes;
+    return std.mem.replaceOwned(u8, arena, bytes, original, dest);
+}
+
+fn fileContent(bytes: []const u8) []const u8 {
+    // A final terminator is optional. Additional blank lines, comments and
+    // directives must still match the replay exactly.
+    const body = std.mem.cutPrefix(u8, bytes, source.bom) orelse bytes;
+    return std.mem.cutSuffix(u8, body, "\r\n") orelse std.mem.cutSuffix(u8, body, "\n") orelse body;
 }
 
 fn verifyTheirsCoverage(
@@ -130,7 +164,7 @@ fn verifyTheirsCoverage(
     }
     if (replay.unresolvedCount() != 0) return error.UnsupportedStructure;
     const replayed = try merge_apply.applyResolved(arena, &replay, false);
-    if (!std.mem.eql(u8, replayed, theirs.bytes)) return error.UnsupportedStructure;
+    if (!std.mem.eql(u8, fileContent(replayed), fileContent(theirs.bytes))) return error.UnsupportedStructure;
 }
 
 fn verifyOursDocumentCoverage(plan: *const MergePlan) Error!void {
@@ -1622,4 +1656,249 @@ test "conflicting inline comments stay with the chosen scalar in either directio
     try testing.expectEqual(@as(usize, 1), reverse.plan.unresolvedCount());
     try resolve(arena, &reverse.plan, 0, .{ .take = .theirs });
     try testing.expectEqualStrings(annotated, try finish(arena, &reverse.plan));
+}
+
+test "two components inserted at the same position follow one stable order" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n";
+    const transform = "--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n";
+    const light = "  - component: {fileID: 3}\n";
+    const sphere = "  - component: {fileID: 4}\n";
+    const a = header ++ light ++ transform ++ "--- !u!108 &3\nLight:\n  m_GameObject: {fileID: 1}\n";
+    const b = header ++ sphere ++ transform ++ "--- !u!135 &4\nSphereCollider:\n  m_GameObject: {fileID: 1}\n";
+    // Unity uses the membership list, not the order of YAML documents, for GetComponents.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        const built = try build(arena, header ++ transform, ours, theirs);
+        const result = try finishForPath(arena, &built.plan, "Actor.prefab");
+        try testing.expect(std.mem.startsWith(u8, result, header ++ light ++ sphere));
+    }
+}
+
+test "Unity import cannot silently raise the maximum sound distance" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!82 &1\nAudioSource:\n  MinDistance: ";
+    const base = header ++ "1\n  MaxDistance: 500\n";
+    const a = header ++ "50\n  MaxDistance: 500\n";
+    const b = header ++ "1\n  MaxDistance: 10\n";
+    // Unity 6000.5.6f1 read back 50 instead of the selected 10.
+    for ([_][]const u8{ a, b }, [_][]const u8{ b, a }) |ours, theirs| {
+        var built = try build(arena, base, ours, theirs);
+        try testing.expectEqual(1, built.plan.unresolvedCount());
+        try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+        try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+    }
+    const safe = try build(arena, base, header ++ "2\n  MaxDistance: 500\n", b);
+    try testing.expectEqualStrings(header ++ "2\n  MaxDistance: 10\n", try finish(arena, &safe.plan));
+}
+
+test "separate joint limit maps cannot form an inverted range" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!153 &1\nConfigurableJoint:\n  m_LowAngularXLimit:\n    limit: ";
+    const high = "\n    bounciness: 0\n  m_HighAngularXLimit:\n    limit: ";
+    const base = header ++ "-50" ++ high ++ "50\n";
+    const ours = header ++ "30" ++ high ++ "50\n";
+    const theirs = header ++ "-50" ++ high ++ "-20\n";
+    // The two limit maps have different keys, but Unity clamps the lower angle to the upper one.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+}
+
+test "sparse distance overrides on one prefab target need a single choice" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const target = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: ";
+    const suffix = "\n      objectReference: {fileID: 0}\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const base = header ++ " []\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const ours = header ++ target ++ "MinDistance\n      value: 50" ++ suffix;
+    const theirs = header ++ target ++ "MaxDistance\n      value: 10" ++ suffix;
+    // Neither side overrides both values. The other endpoint comes from the source prefab.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+}
+
+test "a persistent listener cannot take its target and method from different branches" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // An anchor identifies the listener, not a compatible method on the new receiver.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  onAction:\n    m_PersistentCalls:\n      m_Calls:\n      - m_Target: {fileID: ";
+    const suffix = "\n        m_Mode: 1\n--- !u!114 &2\nMonoBehaviour:\n  m_Enabled: 1\n";
+    const base = prefix ++ "1}\n        m_MethodName: Original" ++ suffix;
+    const target = prefix ++ "2}\n        m_MethodName: Original" ++ suffix;
+    const method = prefix ++ "1}\n        m_MethodName: Changed" ++ suffix;
+    var built = try build(arena, base, target, method);
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(method, try finish(arena, &built.plan));
+}
+
+test "scene overrides keep one listener together without reverting its neighbor" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const entry = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: onAction.m_PersistentCalls.m_Calls.Array.data";
+    const method = entry ++ "[0].m_MethodName\n      value: Changed\n      objectReference: {fileID: 0}";
+    const neighbor = entry ++ "[1].m_MethodName\n      value: Keep\n      objectReference: {fileID: 0}";
+    const target = entry ++ "[0].m_Target\n      value: \n      objectReference: {fileID: 1}";
+    const argument = entry ++ "[0].m_Arguments.m_IntArgument\n      value: 5\n      objectReference: {fileID: 0}";
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    // Unity silently skips a method absent from the selected receiver.
+    var built = try buildForReview(arena, prefix ++ " []" ++ suffix, prefix ++ method ++ neighbor ++ suffix, prefix ++ target ++ argument ++ suffix, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    const result = try finishForPath(arena, &built.plan, "Scene.unity");
+    try testing.expect(std.mem.indexOf(u8, result, method) == null);
+    try testing.expect(std.mem.indexOf(u8, result, neighbor) != null);
+    try testing.expect(std.mem.indexOf(u8, result, target) != null);
+    try testing.expect(std.mem.indexOf(u8, result, argument) != null);
+}
+
+test "a local link cannot acquire a different script at the same file ID" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n";
+    const original = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const replacement = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const fields = "  choice: {fileID: 0}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const base = original ++ fields;
+    const swap = replacement ++ fields;
+    // A typed field becomes null on import. A listener can stop firing even if its file ID never changed.
+    const link = original ++ "  choice: {fileID: 1}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const method = original ++ "  choice: {fileID: 0}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Changed}]\n";
+    try testing.expectError(error.InvalidMerge, build(arena, base, swap, link));
+    try testing.expectError(error.InvalidMerge, build(arena, base, method, swap));
+    const renamed = "  choice: {fileID: 0}\n  name: New\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const safe = try build(arena, base, swap, original ++ renamed);
+    try testing.expectEqualStrings(replacement ++ renamed, try finish(arena, &safe.plan));
+}
+
+test "saving a script choice rechecks the property that refers to it" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  choice: {fileID: ";
+    const base = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host ++ "0}\n";
+    const ours = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host ++ "1}\n";
+    const theirs = header ++ "cccccccccccccccccccccccccccccccc" ++ host ++ "0}\n";
+    // The partial result is safe, but changing the selected script invalidates the automatic link.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    try testing.expectError(error.InvalidMerge, finish(arena, &built.plan));
+    const diagnostic = (try diagnoseResult(arena, &built.plan, "Example.asset")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, 2), diagnostic.file_id.?);
+    try testing.expectEqualStrings("choice", diagnostic.property_path);
+    try testing.expectEqual(@as(i64, 1), diagnostic.related_id.?);
+    try resolve(arena, &built.plan, id, .{ .take = .ours });
+    try testing.expectEqualStrings(ours, try finish(arena, &built.plan));
+}
+
+test "scene overrides bind a method to the local script even when the target override did not change" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const entry = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: ";
+    const listener = entry ++ "onAction.m_PersistentCalls.m_Calls.Array.data[0].";
+    const target = listener ++ "m_Target\n      value: \n      objectReference: {fileID: 2}";
+    const method = listener ++ "m_MethodName\n      value: Changed\n      objectReference: {fileID: 0}";
+    const off = entry ++ "m_Enabled\n      value: 0\n      objectReference: {fileID: 0}";
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const original = suffix ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+    const replacement = suffix ++ "cccccccccccccccccccccccccccccccc, type: 3}\n";
+    const base = prefix ++ target ++ original;
+    const swap = prefix ++ target ++ replacement;
+    // An override after the target can change its meaning. An unrelated override before it only changes its position.
+    try testing.expectError(error.InvalidMerge, build(arena, base, swap, prefix ++ target ++ method ++ original));
+    const safe = try build(arena, base, prefix ++ off ++ target ++ original, swap);
+    try testing.expectEqualStrings(prefix ++ off ++ target ++ replacement, try finishForPath(arena, &safe.plan, "Local.unity"));
+}
+
+test "reordering a component does not bind a typed field to its replacement script" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n";
+    const first = "  - component: {fileID: 5}\n";
+    const second = "  - component: {fileID: 6}\n";
+    const components = "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n  m_Children: []\n" ++
+        "--- !u!65 &5\nBoxCollider:\n  m_GameObject: {fileID: 1}\n--- !u!114 &6\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: ";
+    const original = components ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const replacement = components ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+    // The GameObject still owns the same component, just in a different slot.
+    const result = try build(arena, root ++ first ++ second ++ original, root ++ second ++ first ++ original, root ++ first ++ second ++ replacement);
+    try testing.expectEqualStrings(root ++ second ++ first ++ replacement, try finishForPath(arena, &result.plan, "Owner.prefab"));
+}
+
+test "a new local reference cannot follow a file ID to a different component class" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const receiver = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const collider = "--- !u!65 &1\nBoxCollider:\n  m_IsTrigger: 0\n";
+    const host = "--- !u!114 &2\nMonoBehaviour:\n  choice: {fileID: ";
+    const empty = host ++ "0}\n  name: Original\n";
+    const linked = host ++ "1}\n  name: Original\n";
+    // Unity can display the collider in serialized data while the typed field is null at runtime.
+    try testing.expectError(error.InvalidMerge, build(arena, receiver ++ empty, collider ++ empty, receiver ++ linked));
+    try testing.expectError(error.InvalidMerge, build(arena, receiver ++ empty, receiver ++ linked, collider ++ empty));
+    const renamed = host ++ "0}\n  name: Changed\n";
+    const safe = try build(arena, receiver ++ empty, collider ++ empty, receiver ++ renamed);
+    try testing.expectEqualStrings(collider ++ renamed, try finish(arena, &safe.plan));
+}
+
+test "merge keeps the local file format across independent edits" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = "--- !u!114 &1\nMonoBehaviour:\n  score: 1\n  label: old";
+    const windows = "\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  score: 1\r\n  label: new\r\n";
+    const unix = "--- !u!114 &1\nMonoBehaviour:\n  score: 2 # keep\n  label: old\n";
+    // Git can convert line endings without changing either author's intent.
+    const left = try build(arena, base, windows, unix);
+    try testing.expectEqualStrings("\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  score: 2 # keep\r\n  label: new\r\n", try finish(arena, &left.plan));
+    const right = try build(arena, base, unix, windows);
+    try testing.expectEqualStrings("--- !u!114 &1\nMonoBehaviour:\n  score: 2 # keep\n  label: new\n", try finish(arena, &right.plan));
+    // A missing standalone comment is still a failed replay.
+    const commented = "\xEF\xBB\xBF--- !u!114 &1\r\nMonoBehaviour:\r\n  # important\r\n  score: 1\r\n  label: new\r\n";
+    try testing.expectError(error.UnsupportedStructure, build(arena, base, unix, commented));
+}
+
+test "merge keeps a single BOM when the first document changes" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const bom = "\xEF\xBB\xBF";
+    const first = "--- !u!114 &1\nMonoBehaviour:\n  score: 1\n";
+    const old = "--- !u!114 &2\nMonoBehaviour:\n  label: old\n";
+    const new = "--- !u!114 &2\nMonoBehaviour:\n  label: new\n";
+    // Moving a document boundary must not move the file signature with it.
+    const added = try build(arena, bom ++ old, bom ++ new, bom ++ first ++ old);
+    try testing.expectEqualStrings(bom ++ first ++ new, try finish(arena, &added.plan));
+    const removed = try build(arena, bom ++ first ++ old, bom ++ first ++ new, bom ++ old);
+    try testing.expectEqualStrings(bom ++ new, try finish(arena, &removed.plan));
 }

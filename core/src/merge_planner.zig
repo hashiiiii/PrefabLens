@@ -33,6 +33,7 @@ const SequenceItems = struct {
     theirs: []const SequenceItem,
 };
 
+const Selection = std.StringHashMapUnmanaged(SelectedItem);
 const SelectedItem = struct {
     side: merge_model.Side,
     node: *const model.Node,
@@ -190,6 +191,7 @@ fn buildSemanticWithOptions(
         .theirs = theirs,
         .operations = try operations.toOwnedSlice(arena),
         .atomic_operations = try atomic_operations.toOwnedSlice(arena),
+        .reference_inputs = if (indexes.ours.hasReplacements(&indexes.theirs)) .{ indexes.ours, indexes.theirs } else null,
         .collections = try collection_state.bindings.toOwnedSlice(arena),
         .review = review,
     };
@@ -242,7 +244,7 @@ fn collectDocumentHeader(
 // portable to a different source. Let the whole-document decision handle
 // both the one-sided replacement and any competing edits in that case.
 fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Document) bool {
-    if (!std.mem.eql(u8, ours.type_name, theirs.type_name)) return false;
+    if (!merge_identity.sameTargetType(&ours, &theirs)) return false;
     const registry = DocumentNodes{
         .base = merge_identity.managedRefIds(base),
         .ours = merge_identity.managedRefIds(ours),
@@ -260,12 +262,7 @@ fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Doc
             return false;
         }
     }
-    const key: []const u8 = switch (ours.class_id) {
-        114 => "m_Script",
-        1001 => "m_SourcePrefab",
-        else => return true,
-    };
-    return equalOptional(ours.body.get(key), theirs.body.get(key));
+    return ours.class_id != 1001 or equalOptional(ours.body.get("m_SourcePrefab"), theirs.body.get("m_SourcePrefab"));
 }
 
 fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
@@ -407,7 +404,11 @@ fn groupProperties(
             if (target) |ref| ref.file_id else 0,
             if (target) |ref| ref.guid orelse "" else "",
             @tagName(property),
-            if (property == .axes) property.axes else "",
+            switch (property) {
+                .axes, .listener => |path| path,
+                .range => |range| range.low,
+                .rotation => "",
+            },
         });
         const group = try groups.getOrPut(arena, key);
         if (!group.found_existing) {
@@ -800,14 +801,8 @@ fn indexedDocumentByFileId(
     index: *const merge_identity.Index,
     file_id: i64,
 ) merge_model.Error!*const model.Document {
-    var found: ?*const model.Document = null;
-    var iterator = index.documents.iterator();
-    while (iterator.next()) |entry| {
-        if (entry.key_ptr.file_id != file_id) continue;
-        if (found != null) return error.InvalidMerge;
-        found = entry.value_ptr.*;
-    }
-    return found orelse error.UnsupportedStructure;
+    const target = index.targets.get(file_id) orelse return error.UnsupportedStructure;
+    return target orelse error.InvalidMerge;
 }
 
 const SubtreeBundles = struct {
@@ -1320,31 +1315,31 @@ fn collectMapFields(
     if (parent_path.len == 0 and hasParallelFields(nodes) and
         !equalParallelFields(nodes.base, nodes.ours) and !equalParallelFields(nodes.base, nodes.theirs) and
         !equalParallelFields(nodes.ours, nodes.theirs)) return error.UnsupportedStructure;
-    const group_clipping = document_id.class_id == 20 and parent_path.len == 0 and clippingConflict(nodes);
+    const range = if (parent_path.len == 0) fields.Range.forClass(document_id.class_id) else null;
+    const group_range = if (range) |r| rangeConflict(r, nodes) else false;
     for (try nodes.keys(arena)) |key| {
         const path = if (parent_path.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ parent_path, key });
         const group: ?fields.Group = if ((document_id.class_id == 4 or document_id.class_id == 224) and fields.localRotation(path))
             .rotation
-        else if (group_clipping and fields.Camera.contains(path))
-            .clipping
+        else if (group_range and range.?.contains(path))
+            .{ .range = range.? }
         else
             null;
         try collectField(arena, operations, atomic_operations, document_id, hierarchy_path, path, nodes.child(key), group, base_file, ours_file, theirs_file, component_owners);
     }
 }
 
-fn clippingConflict(nodes: DocumentNodes) bool {
-    const Camera = fields.Camera;
-    var selected: [3]?*const model.Node = undefined;
-    for ([_][]const u8{ Camera.near, Camera.far, Camera.projection }, &selected) |key, *value| {
-        const n = nodes.child(key);
+fn rangeConflict(range: *const fields.Range, nodes: DocumentNodes) bool {
+    var selected: [3]?*const model.Node = @splat(null);
+    for (range.keys(), &selected) |key, *value| {
+        const n = nodes.child(key orelse continue);
         value.* = switch (decide(n.base, n.ours, n.theirs)) {
             .conflict => return true,
             .ours, .common => n.ours,
             .theirs => n.theirs,
         };
     }
-    return !Camera.valid(selected[0], selected[1], selected[2]);
+    return !range.valid(selected);
 }
 
 fn collectField(
@@ -1456,8 +1451,7 @@ fn collectSequence(
     var component_atomic_ids: std.ArrayList(merge_model.AtomicId) = .empty;
     var sequence_has_conflict = false;
     var order_has_conflict = false;
-    var has_sequence_item_change = false;
-    var final_ids: std.ArrayList([]const u8) = .empty;
+    var selection: Selection = .empty;
 
     for (all_ids) |id| {
         const base_item = findSequenceItem(items.base, id);
@@ -1523,6 +1517,9 @@ fn collectSequence(
                     operation_id.* = @intCast(index);
                 }
                 if (component_has_conflict) {
+                    // Until a deletion is confirmed the preview retains the base component.
+                    // Its place relative to new neighbors must survive an edit/delete choice.
+                    if (base_item) |item| selected = .{ .side = .base, .node = item.node };
                     for (operations.items[component_operation_start..]) |*operation| {
                         operation.resolution = .unresolved;
                     }
@@ -1600,7 +1597,6 @@ fn collectSequence(
                 );
                 try sequence_operation_ids.append(arena, @intCast(operations.items.len - 1));
             }
-            has_sequence_item_change = true;
             selected = selectedItem(base_item, ours_item, theirs_item, content_decision);
         } else if (base_item == null and ours_item != null and theirs_item != null and
             !model.Node.eql(ours_item.?.node, theirs_item.?.node))
@@ -1623,10 +1619,9 @@ fn collectSequence(
                 .unresolved,
             );
             try sequence_operation_ids.append(arena, @intCast(operations.items.len - 1));
-            has_sequence_item_change = true;
         }
 
-        if (selected != null) try final_ids.append(arena, id);
+        if (selected) |item| try selection.put(arena, id, item);
         if (kind == .children and !childHasFather(
             base_file,
             ours_file,
@@ -1650,9 +1645,9 @@ fn collectSequence(
         }
     }
 
-    const base_ids = try presentIds(arena, items.base, final_ids.items);
-    const ours_ids = try presentIds(arena, items.ours, final_ids.items);
-    const theirs_ids = try presentIds(arena, items.theirs, final_ids.items);
+    const base_ids = try presentIds(arena, items.base, selection);
+    const ours_ids = try presentIds(arena, items.ours, selection);
+    const theirs_ids = try presentIds(arena, items.theirs, selection);
     const order = try merge_order.merge(arena, base_ids, ours_ids, theirs_ids);
     if (order.conflicts.len != 0) {
         order_has_conflict = true;
@@ -1661,7 +1656,8 @@ fn collectSequence(
     const merged = try renderSequence(
         arena,
         order.items,
-        items,
+        selection,
+        items.ours,
         base_file,
         ours_file,
         theirs_file,
@@ -1680,8 +1676,6 @@ fn collectSequence(
         theirs_file,
         merged,
         if (isPrefabSequenceKind(kind)) order_has_conflict else sequence_has_conflict,
-        kind == .components and component_atomic_ids.items.len != 0 and
-            !has_sequence_item_change and sameRetainedOrder(items.ours, order.items),
     );
     try sequence_operation_ids.append(arena, @intCast(operations.items.len - 1));
 
@@ -2012,38 +2006,13 @@ fn firstSequenceItem(base: ?SequenceItem, ours: ?SequenceItem, theirs: ?Sequence
 fn presentIds(
     arena: std.mem.Allocator,
     items: []const SequenceItem,
-    selected: []const []const u8,
+    selection: Selection,
 ) std.mem.Allocator.Error![]const []const u8 {
     var result: std.ArrayList([]const u8) = .empty;
     for (items) |item| {
-        for (selected) |id| {
-            if (std.mem.eql(u8, item.id, id)) {
-                try result.append(arena, item.id);
-                break;
-            }
-        }
+        if (selection.contains(item.id)) try result.append(arena, item.id);
     }
     return result.toOwnedSlice(arena);
-}
-
-fn sameRetainedOrder(ours: []const SequenceItem, merged: []const []const u8) bool {
-    var ours_index: usize = 0;
-    var merged_index: usize = 0;
-    while (true) {
-        while (ours_index < ours.len and !containsId(merged, ours[ours_index].id)) : (ours_index += 1) {}
-        while (merged_index < merged.len and findSequenceItem(ours, merged[merged_index]) == null) : (merged_index += 1) {}
-        if (ours_index == ours.len or merged_index == merged.len) {
-            return ours_index == ours.len and merged_index == merged.len;
-        }
-        if (!std.mem.eql(u8, ours[ours_index].id, merged[merged_index])) return false;
-        ours_index += 1;
-        merged_index += 1;
-    }
-}
-
-fn containsId(ids: []const []const u8, target: []const u8) bool {
-    for (ids) |id| if (std.mem.eql(u8, id, target)) return true;
-    return false;
 }
 
 fn appendOrderOperation(
@@ -2059,22 +2028,19 @@ fn appendOrderOperation(
     theirs_file: source.ParsedFile,
     merged: merge_model.SideValue,
     has_conflict: bool,
-    keep_ours: bool,
 ) std.mem.Allocator.Error!void {
     const merged_bytes = merged.bytes;
     var ours_value = sequenceSideValue(ours_file, nodes.ours);
-    const replacement = if (keep_ours)
-        if (ours_value) |value| value.bytes else ""
-    else if (!has_conflict)
+    const replacement = if (!has_conflict)
         try merge_yaml.sequenceReplacement(arena, ours_file, nodes.ours, merged_bytes)
     else
         merged_bytes;
-    if (!keep_ours and !has_conflict and merged_bytes.len == 0) {
+    if (!has_conflict and merged_bytes.len == 0) {
         ours_value = sequenceEmptyPatchValue(ours_file, nodes.ours);
     }
     // A computed order is not a source span. Keep its items with its bytes
     // so the writer cannot substitute an entire unmerged input entry.
-    const theirs_value = if (keep_ours or has_conflict or equalOptional(nodes.theirs, merged.node))
+    const theirs_value = if (has_conflict or equalOptional(nodes.theirs, merged.node))
         sequenceSideValue(theirs_file, nodes.theirs)
     else
         merge_model.SideValue{ .node = merged.node, .bytes = replacement, .span = null };
@@ -2110,7 +2076,8 @@ fn sequenceSideValue(file: source.ParsedFile, node: ?*const model.Node) ?merge_m
 fn renderSequence(
     arena: std.mem.Allocator,
     order: []const []const u8,
-    items: SequenceItems,
+    selection: Selection,
+    ours: []const SequenceItem,
     base_file: source.ParsedFile,
     ours_file: source.ParsedFile,
     theirs_file: source.ParsedFile,
@@ -2125,21 +2092,7 @@ fn renderSequence(
         merge_yaml.sequenceIndent(theirs_file, nodes.theirs) orelse
         merge_yaml.sequenceFieldIndent(theirs_file, nodes.theirs) orelse 0;
     for (order, 0..) |id, index| {
-        const base_item = findSequenceItem(items.base, id);
-        const ours_item = findSequenceItem(items.ours, id);
-        const theirs_item = findSequenceItem(items.theirs, id);
-        var selected = selectedItem(base_item, ours_item, theirs_item, decidePresence(
-            base_item != null,
-            ours_item != null,
-            theirs_item != null,
-        )) orelse continue;
-        if (base_item != null and ours_item != null and theirs_item != null) {
-            selected = selectedItem(base_item, ours_item, theirs_item, decide(
-                base_item.?.node,
-                ours_item.?.node,
-                theirs_item.?.node,
-            )) orelse selected;
-        }
+        const selected = selection.get(id) orelse return error.InvalidMerge;
         try selected_nodes.append(arena, @constCast(selected.node));
         if (output.items.len > 0 and output.items[output.items.len - 1] != '\n') {
             try output.appendSlice(arena, ours_file.lineEndingAt(ours_file.bytes.len));
@@ -2153,7 +2106,7 @@ fn renderSequence(
         if (selected.side == .ours) {
             try output.appendSlice(arena, bytes);
         } else {
-            const offset = insertionOffsetForItem(ours_file, items.ours, order, index, nodes.ours);
+            const offset = insertionOffsetForItem(ours_file, ours, order, index, nodes.ours);
             try output.appendSlice(arena, try merge_yaml.reindentSequenceItem(
                 arena,
                 bytes,
@@ -2161,7 +2114,7 @@ fn renderSequence(
                 ours_file.lineEndingAt(offset),
             ));
         }
-        try appendOursGap(arena, &output, ours_file, items.ours, id);
+        try appendOursGap(arena, &output, ours_file, ours, id);
     }
     const sequence = try arena.create(model.Node);
     sequence.* = .{ .seq = try selected_nodes.toOwnedSlice(arena) };

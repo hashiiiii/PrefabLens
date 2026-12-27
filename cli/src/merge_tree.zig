@@ -170,15 +170,17 @@ const Builder = struct {
                             break :blk try std.fmt.allocPrint(self.arena, "{s}{s}", .{ property_path, item });
                         break :blk try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ property_path, item });
                     };
+                    const label = if (operation.group) |group| switch (group) {
+                        .rotation => "Rotation (all axes)",
+                        .clipping => "Camera clip planes",
+                        .axes => |path| try core.displayPropertyPath(self.arena, path),
+                    } else try core.displayPropertyPath(self.arena, labeled_path);
                     try entry.value_ptr.append(self.arena, .{
                         .ordinal = ordinal,
-                        .label = if (operation.isRotation())
-                            if (operation.identity.item_ref) |target|
-                                try std.fmt.allocPrint(self.arena, "Rotation (all axes) #{d}", .{target.file_id})
-                            else
-                                "Rotation (all axes)"
+                        .label = if (operation.group != null and operation.identity.item_ref != null)
+                            try std.fmt.allocPrint(self.arena, "{s} #{d}", .{ label, operation.identity.item_ref.?.file_id })
                         else
-                            try core.displayPropertyPath(self.arena, labeled_path),
+                            label,
                     });
                 },
             }

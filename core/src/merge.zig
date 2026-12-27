@@ -50,7 +50,7 @@ test "semantic classification rejects malformed and structurally invalid assets"
 
 pub fn needsSemanticReview(arena: std.mem.Allocator, bytes: []const u8) Error!bool {
     const parsed = try merge_planner.parseMergeSide(arena, bytes);
-    try merge_validate.validateParsed(arena, parsed);
+    try merge_validate.validateParsed(arena, parsed, "");
     for (parsed.documents) |document| {
         if (document.class_id == 1001 or containsCollection(document.body)) return true;
     }
@@ -107,7 +107,7 @@ fn buildWithOptions(
         try merge_planner.buildSemanticWithContext(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyTheirsCoverage(arena, parsed_base, parsed_ours, parsed_theirs, context);
     try verifyOursDocumentCoverage(&plan);
-    const partial = try merge_apply.validatedPartial(arena, &plan);
+    const partial = try merge_apply.applyValidated(arena, &plan, null);
     return .{
         .plan = plan,
         .partial = partial,
@@ -169,10 +169,10 @@ pub fn resolve(
     var document_custom: ?OperationId = null;
     switch (resolution) {
         .unresolved => return error.InvalidResolution,
-        .take => |side| if (side == .base or (operation.values.get(side) == null and !operation.isRotation()))
+        .take => |side| if (side == .base or (operation.values.get(side) == null and operation.group == null))
             return error.InvalidResolution,
         .custom => |value| {
-            if (operation.isRotation()) return error.InvalidResolution;
+            if (operation.group != null) return error.InvalidResolution;
             if (atomic.kind == .component and
                 (operation.kind == .sequence_membership or operation.kind == .component))
             {
@@ -197,9 +197,9 @@ pub fn resolve(
     for (atomic.operation_ids, previous) |id, *old_resolution| {
         const member = merge_model.operationById(plan, id).?;
         old_resolution.* = member.resolution;
-        // An axis can exist only on the opposite side. Selecting a sparse
-        // rotation removes just those missing overrides, not the whole group.
-        if (stored_resolution == .take and member.isRotation() and member.values.get(stored_resolution.take) == null) {
+        // A sparse override can be absent on the chosen side. Remove only
+        // the missing member, not the entire group.
+        if (stored_resolution == .take and member.group != null and member.values.get(stored_resolution.take) == null) {
             member.resolution = .remove;
         } else if (component_custom) |custom| {
             if (member.id == custom.membership_id) {
@@ -362,7 +362,7 @@ pub fn combinedCollectionValue(arena: std.mem.Allocator, plan: *const MergePlan,
 }
 pub fn supportsCustomResolution(plan: *const MergePlan, operation_id: OperationId) bool {
     const operation = merge_model.operationByIdConst(plan, operation_id) orelse return false;
-    if (operation.isRotation()) return false;
+    if (operation.group != null) return false;
     if (operation.collection != null) return true;
     const atomic = for (plan.atomic_operations) |*candidate| {
         if (candidate.id == operation.atomic_id) break candidate;
@@ -401,9 +401,7 @@ fn equalOptionalValues(a: ?SideValue, b: ?SideValue) bool {
 // The destination, not a temporary Git input name, determines whether a
 // multi-root hierarchy is a valid scene or an invalid prefab.
 pub fn finishForPath(arena: std.mem.Allocator, plan: *const MergePlan, path: []const u8) Error![]const u8 {
-    const result = try finish(arena, plan);
-    try validation.validateForPath(arena, result, path);
-    return result;
+    return merge_apply.applyValidated(arena, plan, path);
 }
 
 pub fn finish(arena: std.mem.Allocator, plan: *const MergePlan) Error![]const u8 {
@@ -1320,4 +1318,97 @@ test "sparse rotation overrides keep the chosen axes and changes to other target
     try testing.expect(std.mem.indexOf(u8, result, x) == null);
     try testing.expect(std.mem.indexOf(u8, result, y) != null);
     try testing.expect(std.mem.indexOf(u8, result, other) != null);
+}
+
+test "a compound field is a single choice regardless of its name or component type" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // Unity serializes both quaternions and Vector4 fields this way. The driver
+    // cannot prove that the four components are independent without type data.
+    const joint = "--- !u!153 &1\nConfigurableJoint:\n  m_TargetRotation: ";
+    const script = "--- !u!114 &2\nMonoBehaviour:\n  spawn: ";
+    const base = "{x: 0, y: 0, z: 0, w: 1}\n";
+    const x = "{x: 0.70710677, y: 0, z: 0, w: 0.70710677}\n";
+    const y = "{x: 0, y: 0.70710677, z: 0, w: 0.70710677}\n";
+    var built = try build(arena, joint ++ base ++ script ++ base, joint ++ x ++ script ++ y, joint ++ y ++ script ++ x);
+    try testing.expectEqual(2, built.plan.unresolvedCount());
+    try testing.expectError(error.InvalidResolution, finish(arena, &built.plan));
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try resolve(arena, &built.plan, built.plan.operations[1].id, .{ .take = .ours });
+    try testing.expectEqualStrings(joint ++ y ++ script ++ y, try finish(arena, &built.plan));
+}
+
+test "unknown compound fields require a choice but an independent edit survives" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // Two different keys do not establish that the resulting interval makes sense.
+    const prefix = "--- !u!114 &2\nMonoBehaviour:\n  interval:\n";
+    const base = prefix ++ "    start: 0\n    end: 100\n  count: 1\n";
+    const ours = prefix ++ "    start: 50\n    end: 100\n  count: 2\n";
+    const theirs = prefix ++ "    start: 0\n    end: 10\n  count: 1\n";
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(prefix ++ "    start: 0\n    end: 10\n  count: 2\n", try finish(arena, &built.plan));
+    const one_side = try build(arena, base, base, theirs);
+    try testing.expectEqualStrings(theirs, try finish(arena, &one_side.plan));
+}
+
+test "collection items cannot synthesize a rotation from two branches" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // An array anchor identifies the item, not the meaning of its axes.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  rotations: [";
+    const base = prefix ++ "{x: 0, y: 0, z: 0, w: 1}]\n";
+    const ours = prefix ++ "{x: 1, y: 0, z: 0, w: 0}]\n";
+    const theirs = prefix ++ "{x: 0, y: 1, z: 0, w: 0}]\n";
+    var built = try build(arena, base, ours, theirs);
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
+}
+
+test "sparse axes on the same prefab target stay scoped to their full property path" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const entry = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: poses.Array.data";
+    const value = "\n      value: 1\n      objectReference: {fileID: 0}";
+    const x = entry ++ "[0].aim.x" ++ value;
+    const y = entry ++ "[0].aim.y" ++ value;
+    const other = entry ++ "[1].aim.x" ++ value;
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    // The other array item has the same field name but represents another rotation.
+    var built = try buildForReview(arena, prefix ++ " []" ++ suffix, prefix ++ x ++ other ++ suffix, prefix ++ y ++ suffix, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    const result = try finish(arena, &built.plan);
+    try testing.expect(std.mem.indexOf(u8, result, x) == null);
+    try testing.expect(std.mem.indexOf(u8, result, y) != null);
+    try testing.expect(std.mem.indexOf(u8, result, other) != null);
+}
+
+test "camera edits require one choice only when their combination would change on import" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!20 &1\nCamera:\n  near clip plane: ";
+    const base = prefix ++ "0.3\n  far clip plane: 1000\n";
+    const ours = prefix ++ "50\n  far clip plane: 1000\n";
+    const theirs = prefix ++ "0.3\n  far clip plane: 10\n";
+    // Import would overwrite the selected far plane with 50.01 despite a clean YAML merge.
+    var built = try build(arena, base, ours, theirs);
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try testing.expectEqualStrings(ours, built.partial);
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(theirs, try finishForPath(arena, &built.plan, "Camera.asset"));
+    const compatible = try build(arena, base, theirs, prefix ++ "2\n  far clip plane: 1000\n");
+    try testing.expectEqualStrings(prefix ++ "2\n  far clip plane: 10\n", try finish(arena, &compatible.plan));
 }

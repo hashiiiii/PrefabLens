@@ -8,7 +8,7 @@ const merge_yaml = @import("merge_yaml.zig");
 
 const testing = std.testing;
 
-const Field = struct { document: merge_model.DocumentId, path: []const u8 };
+const Field = struct { document: merge_model.DocumentId, path: []const u8, expected: ?*const model.Node = null };
 
 pub const Patch = struct {
     span: source.Span,
@@ -18,6 +18,7 @@ pub const Patch = struct {
     change: union(enum) {
         none,
         insert_field: Field,
+        replace_field: Field,
         remove_field: Field,
         insert_document,
     } = .none,
@@ -81,18 +82,28 @@ pub fn applyResolved(
     return applyPatches(arena, plan.ours.bytes, patches);
 }
 
-pub fn validatedPartial(arena: std.mem.Allocator, plan: *const merge_model.MergePlan) merge_model.Error![]const u8 {
-    const patches = try resolvedPatches(arena, plan, false);
+// A preview may have pending choices. The result for a destination path may not.
+pub fn applyValidated(arena: std.mem.Allocator, plan: *const merge_model.MergePlan, path: ?[]const u8) merge_model.Error![]const u8 {
+    const patches = try resolvedPatches(arena, plan, path != null);
     const output = try applyPatches(arena, plan.ours.bytes, patches);
     const parsed = try parser.parseSpanned(arena, output);
-    try @import("merge_validate.zig").validateParsed(arena, parsed);
-    // Well-formed YAML alone cannot prove that an inserted key stayed on its owner.
+    try @import("merge_validate.zig").validateParsed(arena, parsed, path orelse "");
+    // Replaying Theirs alone cannot catch a misplaced or overwritten value
+    // when several edits share an offset in Ours. Check the actual result.
     for (patches) |patch| {
-        if (patch.change != .insert_field) continue;
-        const field = patch.change.insert_field;
+        const field = switch (patch.change) {
+            .insert_field, .remove_field, .replace_field => |field| field,
+            else => continue,
+        };
         const owner = findDocument(parsed, field.document) orelse return error.InvalidMerge;
         const parent = try fieldParent(owner.body, field.path);
-        if (parent.get(fieldName(field.path)) == null) return error.InvalidMerge;
+        const actual = parent.get(fieldName(field.path));
+        if (patch.change == .remove_field) {
+            if (actual != null) return error.InvalidMerge;
+        } else {
+            const value = actual orelse return error.InvalidMerge;
+            if (field.expected) |expected| if (!model.Node.eql(value, expected)) return error.InvalidMerge;
+        }
     }
     return output;
 }
@@ -283,6 +294,11 @@ fn appendPatch(
             break :blk input;
         },
     };
+    const field = Field{
+        .document = operation.identity.document,
+        .path = operation.property_path,
+        .expected = if (operation.resolution == .take) operation.values.get(operation.resolution.take).?.node else null,
+    };
     if (operation.values.ours) |ours| {
         if (ours.node) |ours_node| {
             if (ours_node.* == .map or ours_node.* == .seq) {
@@ -298,6 +314,7 @@ fn appendPatch(
                 return patches.append(arena, .{
                     .span = ours_span,
                     .replacement = selected_bytes,
+                    .change = .{ .replace_field = field },
                     .atomic_id = operation.atomic_id,
                     .order = operation.id,
                 });
@@ -308,6 +325,7 @@ fn appendPatch(
         return patches.append(arena, .{
             .span = span,
             .replacement = replacement,
+            .change = if (field.expected != null and operation.kind == .field) .{ .replace_field = field } else .none,
             .atomic_id = operation.atomic_id,
             .order = operation.id,
         });
@@ -332,7 +350,7 @@ fn appendPatch(
         .replacement = inserted,
         .atomic_id = operation.atomic_id,
         .order = entry.whole.start,
-        .change = .{ .insert_field = .{ .document = operation.identity.document, .path = operation.property_path } },
+        .change = .{ .insert_field = field },
     });
 }
 

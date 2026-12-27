@@ -1,4 +1,5 @@
 const std = @import("std");
+const field_policy = @import("merge_fields.zig");
 const model = @import("model.zig");
 const ordered = @import("merge_collection.zig");
 const context = @import("merge_context.zig");
@@ -6,7 +7,7 @@ const packed_int = @import("merge_packed.zig");
 const dictionary = @import("merge_dictionary.zig");
 const A = std.mem.Allocator;
 pub const Side = enum { base, ours, theirs };
-pub const Nodes = struct { base: ?*const model.Node, ours: ?*const model.Node, theirs: ?*const model.Node };
+pub const Nodes = field_policy.Nodes;
 pub const Input = struct {
     nodes: Nodes,
     schema: ?context.Field = null,
@@ -81,15 +82,15 @@ pub fn build(arena: A, input: Input) Error!Plan {
                 const ours_layout = tokenLayout(input.nodes.ours);
                 const theirs_layout = tokenLayout(input.nodes.theirs);
                 layout = if (ours_layout == theirs_layout or base_layout == theirs_layout) ours_layout else theirs_layout;
-                root = try planValue(arena, &conflicts, logical, false);
+                root = try planValue(arena, &conflicts, logical, .field);
             },
-            .ordered => root = try planValue(arena, &conflicts, input.nodes, true),
+            .ordered => root = try planValue(arena, &conflicts, input.nodes, .ordered),
             .dictionary => root = try planDictionary(arena, &conflicts, input.nodes) orelse
                 try conflict(arena, &conflicts, input.nodes, .context_required, anySequence(input.nodes)),
         }
     } else if (try planDictionary(arena, &conflicts, input.nodes)) |planned| {
         root = planned;
-    } else root = try planValue(arena, &conflicts, logical, false);
+    } else root = try planValue(arena, &conflicts, logical, .field);
     if (input.review) {
         root = try wrapReviewGroups(arena, &conflicts, &review_groups, root, input.nodes);
         // Packed arrays are represented by encoded scalar source nodes while
@@ -412,7 +413,7 @@ fn planDictionaryEntry(
         .base = base_entry.?.item,
         .ours = ours_entry.?.item,
         .theirs = theirs_entry.?.item,
-    }, false);
+    }, .item);
 }
 
 fn leafDictionaryValue(n: *const model.Node) bool {
@@ -441,7 +442,7 @@ fn planDictionaryValue(
         if (eql(ours_value, base_value)) return null;
         return try conflict(arena, list, .{ .base = base_value, .ours = ours_value, .theirs = null }, .delete_edit, false);
     }
-    return planValue(arena, list, .{ .base = base_value, .ours = ours_value, .theirs = theirs_value }, false);
+    return planValue(arena, list, .{ .base = base_value, .ours = ours_value, .theirs = theirs_value }, .item);
 }
 
 fn dictionaryKeyPath(arena: A, key: *const model.Node) A.Error![]const u8 {
@@ -458,11 +459,7 @@ fn planMapFields(arena: A, list: *std.ArrayList(Conflict), n: Nodes, skip_parall
                 if (std.mem.eql(u8, f.key, entry.key)) continue :next_field;
             }
             const first_conflict = list.items.len;
-            const value = try planValue(arena, list, .{
-                .base = model.Node.get(n.base, entry.key),
-                .ours = model.Node.get(n.ours, entry.key),
-                .theirs = model.Node.get(n.theirs, entry.key),
-            }, false);
+            const value = try planValue(arena, list, n.child(entry.key), .field);
             try fields.append(arena, .{ .key = entry.key, .value = value });
             try prefixConflicts(arena, list, first_conflict, entry.key);
         }
@@ -470,16 +467,22 @@ fn planMapFields(arena: A, list: *std.ArrayList(Conflict), n: Nodes, skip_parall
     return fields;
 }
 
-fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, ordered_schema: bool) Error!*const Value {
+const Scope = enum { field, ordered, item };
+
+fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, scope: Scope) Error!*const Value {
     if (n.base == null and n.ours != null and n.theirs != null and n.ours.?.* == .seq and n.theirs.?.* == .seq) {
-        return planValue(arena, list, .{ .base = try node(arena, .{ .seq = &.{} }), .ours = n.ours, .theirs = n.theirs }, ordered_schema);
+        return planValue(arena, list, .{ .base = try node(arena, .{ .seq = &.{} }), .ours = n.ours, .theirs = n.theirs }, scope);
     }
-    if (!ordered_schema) {
+    if (scope != .ordered) {
         if (try planDictionary(arena, list, n)) |planned| return planned;
     }
     if (eql(n.ours, n.theirs) or eql(n.base, n.theirs)) return alloc(arena, .{ .accepted = n.ours });
     if (eql(n.base, n.ours)) return alloc(arena, .{ .accepted = n.theirs });
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .map and n.ours.?.* == .map and n.theirs.?.* == .map) {
+        // An identified item can expose its fields, but its axes can still be
+        // one quaternion. Nested values follow the ordinary field policy.
+        const record = scope == .item and !field_policy.isAxisValue(n.base.?);
+        if (!record and !n.isContainer()) return conflict(arena, list, n, .edit_edit, false);
         var fields = try planMapFields(arena, list, n, false);
         return alloc(arena, .{ .map = try fields.toOwnedSlice(arena) });
     }
@@ -503,7 +506,7 @@ fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, ordered_schema:
                 if (c.kind == .edit_edit and c.base.len == 1 and c.ours.len == 1 and c.theirs.len == 1 and referenced(input, c.base[0]).* == .map and referenced(input, c.ours[0]).* == .map and referenced(input, c.theirs[0]).* == .map) {
                     try pieces.append(arena, .{
                         .spread = false,
-                        .value = try planValue(arena, list, .{ .base = referenced(input, c.base[0]), .ours = referenced(input, c.ours[0]), .theirs = referenced(input, c.theirs[0]) }, false),
+                        .value = try planValue(arena, list, .{ .base = referenced(input, c.base[0]), .ours = referenced(input, c.ours[0]), .theirs = referenced(input, c.theirs[0]) }, .item),
                         .review_nodes = .{
                             .base = referenced(input, c.base[0]),
                             .ours = referenced(input, c.ours[0]),

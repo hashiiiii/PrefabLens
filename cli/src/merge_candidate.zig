@@ -23,10 +23,11 @@ const Node = struct {
     path: []const u8,
     unity: bool = false,
     relevant: bool = false,
+    scalar_only: bool = true,
     changed: bool = false,
     uncertain_identity: bool = false,
 };
-const Classification = struct { unity: bool = false, relevant: bool = false };
+const Classification = struct { unity: bool, review: core.merge.ReviewKind };
 pub const Item = struct {
     paths: []const []const u8,
     conflict: ?strategy.Conflict = null,
@@ -106,7 +107,10 @@ pub const Candidate = struct {
         defer memory.deinit();
         const bytes = try self.readBlob(oid, memory.allocator());
         const unity = core.isUnityYaml(bytes);
-        const value: Classification = .{ .unity = unity, .relevant = unity and (core.merge.needsSemanticReview(memory.allocator(), bytes) catch true) };
+        const value: Classification = .{
+            .unity = unity,
+            .review = if (unity) core.merge.reviewKind(memory.allocator(), bytes) catch .schema else .scalar,
+        };
         try self.classifications.put(oid, value);
         return value;
     }
@@ -128,7 +132,8 @@ pub const Candidate = struct {
             if (!metadata) {
                 const value = try self.classify(entry.oid);
                 n.unity = n.unity or value.unity;
-                n.relevant = n.relevant or value.relevant;
+                n.relevant = n.relevant or value.review == .schema;
+                n.scalar_only = n.scalar_only and value.unity and value.review == .scalar;
                 continue;
             }
             // Classification must not retain every asset's bytes or parsed YAML
@@ -173,7 +178,7 @@ pub const Candidate = struct {
             try self.inspect(n, false);
             // Git can combine separate lines without invoking the driver. Even
             // scalar changes can require one decision across multiple fields.
-            if (n.unity and n.changed and self.needsMergeReview(n.path)) n.relevant = true;
+            if (n.unity and n.changed and self.needsMergeReview(n.*)) n.relevant = true;
             // Source changes can invalidate even unchanged dependents, so their
             // semantic review must survive the changed-path filter.
             if (n.unity and recheck) n.changed = true;
@@ -191,7 +196,8 @@ pub const Candidate = struct {
         }
     }
 
-    fn needsMergeReview(self: *const Candidate, path: []const u8) bool {
+    fn needsMergeReview(self: *const Candidate, candidate: Node) bool {
+        const path = candidate.path;
         // Snapshots contain the bases, both heads and Git's tentative result.
         const snapshots = self.snapshots.items;
         const bases = snapshots[0 .. snapshots.len - 3];
@@ -209,7 +215,7 @@ pub const Candidate = struct {
         if (!regular(ours.mode) or !regular(theirs.mode) or equalEntry(ours, theirs)) return false;
         // Only Git has the virtual ancestor in a criss-cross merge. Keep its
         // validated scalar result, but never treat a format change as scalar.
-        if (bases.len != 1) return !self.classifications.get(ours.oid).?.unity or !self.classifications.get(theirs.oid).?.unity;
+        if (bases.len != 1) return !candidate.scalar_only;
         const base = bases[0].get(path);
         return !equalEntry(base, ours) and !equalEntry(base, theirs);
     }

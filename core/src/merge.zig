@@ -48,13 +48,26 @@ test "semantic classification rejects malformed and structurally invalid assets"
     try testing.expectError(error.InvalidMerge, needsSemanticReview(memory.allocator(), "--- !u!114 &1\nMonoBehaviour:\n  target: {fileID: 99}\n"));
 }
 
+pub const ReviewKind = enum { scalar, structured, schema };
+
 pub fn needsSemanticReview(arena: std.mem.Allocator, bytes: []const u8) Error!bool {
+    return try reviewKind(arena, bytes) == .schema;
+}
+
+pub fn reviewKind(arena: std.mem.Allocator, bytes: []const u8) Error!ReviewKind {
     const parsed = try merge_planner.parseMergeSide(arena, bytes);
     try merge_validate.validateParsed(arena, parsed, "");
+    var kind: ReviewKind = .scalar;
     for (parsed.documents) |document| {
-        if (document.class_id == 1001 or containsCollection(document.body)) return true;
+        if (document.class_id == 1001 or containsCollection(document.body)) return .schema;
+        // Even without a collection or script, nested values and references
+        // can bind edits on separate lines into one decision.
+        for (document.body.map) |entry| if (entry.value.* != .scalar) {
+            kind = .structured;
+            break;
+        };
     }
-    return false;
+    return kind;
 }
 
 fn containsCollection(node: *const model.Node) bool {

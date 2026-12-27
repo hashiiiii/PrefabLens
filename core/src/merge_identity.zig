@@ -23,6 +23,13 @@ pub const Index = struct {
     }
 };
 
+pub fn sameScript(a: *const model.Document, b: *const model.Document) bool {
+    const left = a.body.get("m_Script");
+    const right = b.body.get("m_Script");
+    if (left == null or right == null) return left == right;
+    return model.Node.eql(left.?, right.?);
+}
+
 pub fn documentId(document: model.Document) merge_model.DocumentId {
     return .{ .class_id = document.class_id, .file_id = document.file_id };
 }

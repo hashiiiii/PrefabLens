@@ -219,6 +219,10 @@ If both sides change a compound field differently, you may need to choose one si
 
 PrefabLens treats a Transform or RectTransform rotation and its Euler hint as a single choice. It groups per-axis rotation overrides by prefab target and property path, including array indices.
 
+PrefabLens keeps each persistent `UnityEvent` listener's target, method, and arguments together. If one branch changes the receiver and the other changes the method, choose one version of that listener. Changes to other listeners can still merge independently.
+
+If two scripts share a local file ID across branches, a new reference must come from the same input as the script it points to. Otherwise, a typed field could become null when Unity imports the result. This check does not verify that a method exists in the compiled script.
+
 Camera clip planes merge independently when the combined range is valid. Otherwise, choose one side's settings. The far plane must be at least 0.01 beyond the near plane. A perspective camera also needs a near plane of at least 0.01. Orthographic cameras can use negative distances.
 
 PrefabLens also checks audio and reverb distances, spotlight angles, and limits on `CharacterJoint`, `ConfigurableJoint`, `HingeJoint`, and `SliderJoint2D` components. For example, a minimum audio distance of 50 and a maximum of 10 would make Unity raise the maximum on import. PrefabLens asks you to choose one side instead. For prefab overrides, the source may supply one endpoint, so PrefabLens groups changes to the same range on the same target.

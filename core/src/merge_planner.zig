@@ -191,6 +191,11 @@ fn buildSemanticWithOptions(
         .theirs = theirs,
         .operations = try operations.toOwnedSlice(arena),
         .atomic_operations = try atomic_operations.toOwnedSlice(arena),
+        .script_inputs = for (ours.documents) |*doc| {
+            if (doc.class_id != 114) continue;
+            const other = indexes.theirs.document(merge_identity.documentId(doc.*)) orelse continue;
+            if (!merge_identity.sameScript(doc, other)) break .{ indexes.ours, indexes.theirs };
+        } else null,
         .collections = try collection_state.bindings.toOwnedSlice(arena),
         .review = review,
     };
@@ -261,12 +266,11 @@ fn sameFieldSource(base: model.Document, ours: model.Document, theirs: model.Doc
             return false;
         }
     }
-    const key: []const u8 = switch (ours.class_id) {
-        114 => "m_Script",
-        1001 => "m_SourcePrefab",
-        else => return true,
+    return switch (ours.class_id) {
+        114 => merge_identity.sameScript(&ours, &theirs),
+        1001 => equalOptional(ours.body.get("m_SourcePrefab"), theirs.body.get("m_SourcePrefab")),
+        else => true,
     };
-    return equalOptional(ours.body.get(key), theirs.body.get(key));
 }
 
 fn registryEntry(registry: *const model.Node, id: i64) ?*const model.Node {
@@ -409,7 +413,7 @@ fn groupProperties(
             if (target) |ref| ref.guid orelse "" else "",
             @tagName(property),
             switch (property) {
-                .axes => |path| path,
+                .axes, .listener => |path| path,
                 .range => |range| range.low,
                 .rotation => "",
             },

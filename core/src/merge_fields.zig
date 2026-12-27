@@ -59,6 +59,10 @@ pub fn isAxisValue(node: *const Node) bool {
     return node.map.len > 0;
 }
 
+pub fn isListener(node: *const Node) bool {
+    return node.get("m_Target") != null and node.get("m_MethodName") != null;
+}
+
 pub fn localRotation(path: []const u8) bool {
     return eql(u8, path, "m_LocalRotation") or eql(u8, path, "m_LocalEulerAnglesHint");
 }
@@ -69,9 +73,21 @@ pub const Group = union(enum) {
     rotation,
     range: *const Range,
     axes: []const u8,
+    listener: []const u8,
 
     pub fn override(path: []const u8) ?Group {
         if (localRotation(path)) return .rotation;
+        // Arguments can be nested several levels below the listener. The last
+        // dot alone would separate them from the target and method.
+        const calls = "m_PersistentCalls.m_Calls.Array.data[";
+        if (std.mem.lastIndexOf(u8, path, calls)) |at| {
+            const start = at + calls.len;
+            if ((at == 0 or path[at - 1] == '.') and start < path.len) {
+                if (std.mem.indexOfPos(u8, path, start, "].")) |end| {
+                    return .{ .listener = path[0 .. end + 1] };
+                }
+            }
+        }
         // An override has no local class ID and can omit either inherited endpoint.
         for (&Range.ranges) |*range| {
             if (eql(u8, path, range.low) or eql(u8, path, range.high) or

@@ -412,9 +412,9 @@ fn planValue(arena: A, list: *std.ArrayList(Conflict), n: Nodes, scope: Scope) E
     if (eql(n.ours, n.theirs) or eql(n.base, n.theirs)) return alloc(arena, .{ .accepted = n.ours });
     if (eql(n.base, n.ours)) return alloc(arena, .{ .accepted = n.theirs });
     if (n.base != null and n.ours != null and n.theirs != null and n.base.?.* == .map and n.ours.?.* == .map and n.theirs.?.* == .map) {
-        // An identified item can expose its fields, but its axes can still be
-        // one quaternion. Nested values follow the ordinary field policy.
-        const record = scope == .item and !field_policy.isAxisValue(n.base.?);
+        // An item anchor proves identity, not that the members of a quaternion
+        // or a persistent call can be chosen independently.
+        const record = scope == .item and !field_policy.isAxisValue(n.base.?) and !field_policy.isListener(n.base.?);
         if (!record and !n.isContainer()) return conflict(arena, list, n, .edit_edit, false);
         var fields = try planMapFields(arena, list, n, false);
         return alloc(arena, .{ .map = .{ .fields = try fields.toOwnedSlice(arena) } });

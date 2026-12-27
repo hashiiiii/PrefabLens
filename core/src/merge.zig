@@ -1696,3 +1696,126 @@ test "sparse distance overrides on one prefab target need a single choice" {
     try resolve(arena, &built.plan, id, .{ .take = .theirs });
     try testing.expectEqualStrings(theirs, try finish(arena, &built.plan));
 }
+
+test "a persistent listener cannot take its target and method from different branches" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // An anchor identifies the listener, not a compatible method on the new receiver.
+    const prefix = "--- !u!114 &1\nMonoBehaviour:\n  onAction:\n    m_PersistentCalls:\n      m_Calls:\n      - m_Target: {fileID: ";
+    const suffix = "\n        m_Mode: 1\n--- !u!114 &2\nMonoBehaviour:\n  m_Enabled: 1\n";
+    const base = prefix ++ "1}\n        m_MethodName: Original" ++ suffix;
+    const target = prefix ++ "2}\n        m_MethodName: Original" ++ suffix;
+    const method = prefix ++ "1}\n        m_MethodName: Changed" ++ suffix;
+    var built = try build(arena, base, target, method);
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    try resolve(arena, &built.plan, built.plan.operations[0].id, .{ .take = .theirs });
+    try testing.expectEqualStrings(method, try finish(arena, &built.plan));
+}
+
+test "scene overrides keep one listener together without reverting its neighbor" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const entry = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: onAction.m_PersistentCalls.m_Calls.Array.data";
+    const method = entry ++ "[0].m_MethodName\n      value: Changed\n      objectReference: {fileID: 0}";
+    const neighbor = entry ++ "[1].m_MethodName\n      value: Keep\n      objectReference: {fileID: 0}";
+    const target = entry ++ "[0].m_Target\n      value: \n      objectReference: {fileID: 1}";
+    const argument = entry ++ "[0].m_Arguments.m_IntArgument\n      value: 5\n      objectReference: {fileID: 0}";
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    // Unity silently skips a method absent from the selected receiver.
+    var built = try buildForReview(arena, prefix ++ " []" ++ suffix, prefix ++ method ++ neighbor ++ suffix, prefix ++ target ++ argument ++ suffix, .{});
+    try testing.expectEqual(1, built.plan.unresolvedCount());
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    const result = try finishForPath(arena, &built.plan, "Scene.unity");
+    try testing.expect(std.mem.indexOf(u8, result, method) == null);
+    try testing.expect(std.mem.indexOf(u8, result, neighbor) != null);
+    try testing.expect(std.mem.indexOf(u8, result, target) != null);
+    try testing.expect(std.mem.indexOf(u8, result, argument) != null);
+}
+
+test "a local link cannot acquire a different script at the same file ID" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n";
+    const original = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host;
+    const replacement = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host;
+    const fields = "  choice: {fileID: 0}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const base = original ++ fields;
+    const swap = replacement ++ fields;
+    // A typed field becomes null on import. A listener can stop firing even if its file ID never changed.
+    const link = original ++ "  choice: {fileID: 1}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const method = original ++ "  choice: {fileID: 0}\n  name: Receiver\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Changed}]\n";
+    try testing.expectError(error.InvalidMerge, build(arena, base, swap, link));
+    try testing.expectError(error.InvalidMerge, build(arena, base, method, swap));
+    const renamed = "  choice: {fileID: 0}\n  name: New\n  calls: [{m_Target: {fileID: 1}, m_MethodName: Original}]\n";
+    const safe = try build(arena, base, swap, original ++ renamed);
+    try testing.expectEqualStrings(replacement ++ renamed, try finish(arena, &safe.plan));
+}
+
+test "saving a script choice rechecks the property that refers to it" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const host = ", type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  choice: {fileID: ";
+    const base = header ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ host ++ "0}\n";
+    const ours = header ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ host ++ "1}\n";
+    const theirs = header ++ "cccccccccccccccccccccccccccccccc" ++ host ++ "0}\n";
+    // The partial result is safe, but changing the selected script invalidates the automatic link.
+    var built = try buildForReview(arena, base, ours, theirs, .{});
+    const id = for (built.plan.operations) |op| {
+        if (op.resolution == .unresolved) break op.id;
+    } else return error.TestUnexpectedResult;
+    try resolve(arena, &built.plan, id, .{ .take = .theirs });
+    try testing.expectError(error.InvalidMerge, finish(arena, &built.plan));
+    const diagnostic = (try diagnoseResult(arena, &built.plan, "Example.asset")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, 2), diagnostic.file_id.?);
+    try testing.expectEqualStrings("choice", diagnostic.property_path);
+    try testing.expectEqual(@as(i64, 1), diagnostic.related_id.?);
+    try resolve(arena, &built.plan, id, .{ .take = .ours });
+    try testing.expectEqualStrings(ours, try finish(arena, &built.plan));
+}
+
+test "scene overrides bind a method to the local script even when the target override did not change" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = "--- !u!1001 &1\nPrefabInstance:\n  m_Modification:\n    m_Modifications:";
+    const entry = "\n    - target: {fileID: 7, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n      propertyPath: ";
+    const listener = entry ++ "onAction.m_PersistentCalls.m_Calls.Array.data[0].";
+    const target = listener ++ "m_Target\n      value: \n      objectReference: {fileID: 2}";
+    const method = listener ++ "m_MethodName\n      value: Changed\n      objectReference: {fileID: 0}";
+    const off = entry ++ "m_Enabled\n      value: 0\n      objectReference: {fileID: 0}";
+    const suffix = "\n  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n--- !u!114 &2\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: ";
+    const original = suffix ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+    const replacement = suffix ++ "cccccccccccccccccccccccccccccccc, type: 3}\n";
+    const base = prefix ++ target ++ original;
+    const swap = prefix ++ target ++ replacement;
+    // An override after the target can change its meaning. An unrelated override before it only changes its position.
+    try testing.expectError(error.InvalidMerge, build(arena, base, swap, prefix ++ target ++ method ++ original));
+    const safe = try build(arena, base, prefix ++ off ++ target ++ original, swap);
+    try testing.expectEqualStrings(prefix ++ off ++ target ++ replacement, try finishForPath(arena, &safe.plan, "Local.unity"));
+}
+
+test "reordering a component does not bind a typed field to its replacement script" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = "--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n";
+    const first = "  - component: {fileID: 5}\n";
+    const second = "  - component: {fileID: 6}\n";
+    const components = "--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n  m_Children: []\n" ++
+        "--- !u!65 &5\nBoxCollider:\n  m_GameObject: {fileID: 1}\n--- !u!114 &6\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: ";
+    const original = components ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n";
+    const replacement = components ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}\n";
+    // The GameObject still owns the same component, just in a different slot.
+    const result = try build(arena, root ++ first ++ second ++ original, root ++ second ++ first ++ original, root ++ first ++ second ++ replacement);
+    try testing.expectEqualStrings(root ++ second ++ first ++ replacement, try finishForPath(arena, &result.plan, "Owner.prefab"));
+}

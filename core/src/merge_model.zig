@@ -111,6 +111,7 @@ pub const MergePlan = struct {
     theirs: source.ParsedFile,
     operations: []Operation,
     atomic_operations: []AtomicOperation,
+    script_inputs: ?[2]@import("merge_identity.zig").Index = null,
     collections: []const @import("merge_binding.zig").Binding = &.{},
     review: bool = false,
 

@@ -1,6 +1,24 @@
 const std = @import("std");
 pub const Error = std.mem.Allocator.Error || error{InvalidValue};
 
+pub const Style = enum { block, flow };
+
+// A block property path may contain brackets. In a flow collection the same
+// punctuation can start a nested value or split a scalar into multiple items.
+pub fn validToken(text: []const u8, style: Style) bool {
+    if (text.len == 0) return false;
+    if (text[0] == '\'' or text[0] == '"') return true; // decode checks quoted text.
+    if (std.mem.indexOfScalar(u8, ",[]{}#!&*|>%@`", text[0]) != null) return false;
+    if ((text[0] == '-' or text[0] == '?' or text[0] == ':') and
+        (text.len == 1 or std.ascii.isWhitespace(text[1]))) return false;
+    if (style == .flow and std.mem.indexOfAny(u8, text, "[]{},?:") != null) return false;
+    for (text, 0..) |byte, i| {
+        if (byte == ':' and (i + 1 == text.len or std.ascii.isWhitespace(text[i + 1]))) return false;
+        if (byte == '#' and (i == 0 or std.ascii.isWhitespace(text[i - 1]))) return false;
+    }
+    return true;
+}
+
 pub fn quote(arena: std.mem.Allocator, value: []const u8) Error![]const u8 {
     var output: std.ArrayList(u8) = .empty;
     var iterator = (std.unicode.Utf8View.init(value) catch return error.InvalidValue).iterator();

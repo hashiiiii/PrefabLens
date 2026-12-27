@@ -95,27 +95,18 @@ fn validateRawText(text: []const u8) Error!void {
     }
 }
 
-fn validatePlain(text: []const u8, key: bool) Error!void {
-    if (text.len == 0) return error.InvalidValue;
-    if (text[0] == '"' or text[0] == '\'') return;
-    if (std.mem.indexOfScalar(u8, ",[]{}#&*!|>'\"%@`", text[0]) != null) return error.InvalidValue;
-    if ((text[0] == '-' or text[0] == '?' or text[0] == ':') and
-        (text.len == 1 or std.ascii.isWhitespace(text[1]))) return error.InvalidValue;
-    for (text, 0..) |byte, i| {
-        if (std.mem.indexOfScalar(u8, "[]{},", byte) != null) return error.InvalidValue;
-        if (byte == ':' and (key or i + 1 == text.len or std.ascii.isWhitespace(text[i + 1]))) return error.InvalidValue;
-        if (byte == '#' and (i == 0 or std.ascii.isWhitespace(text[i - 1]))) return error.InvalidValue;
-    }
+fn validatePlain(text: []const u8) Error!void {
+    if (!@import("yaml_scalar.zig").validToken(text, .flow)) return error.InvalidValue;
 }
 
 fn validateFlowNode(arena: std.mem.Allocator, parsed: source.ParsedFile, node: *const model.Node) Error!void {
     switch (node.*) {
-        .scalar => try validatePlain(parsed.nodeBytes(node) orelse return error.InvalidValue, false),
+        .scalar => try validatePlain(parsed.nodeBytes(node) orelse return error.InvalidValue),
         .ref => {},
         .seq => |items| for (items) |item| try validateFlowNode(arena, parsed, item),
         .map => |entries| for (entries) |entry| {
             const span = parsed.entry_spans.get(entry.value) orelse return error.InvalidValue;
-            try validatePlain(span.key.bytes(parsed.bytes), true);
+            try validatePlain(span.key.bytes(parsed.bytes));
             try validateFlowNode(arena, parsed, entry.value);
         },
     }
@@ -169,8 +160,8 @@ fn appendScalar(arena: std.mem.Allocator, output: *std.ArrayList(u8), scalar: []
         if (point < 0x20 or (point >= 0x7f and point <= 0x9f) or point == 0x2028 or point == 0x2029 or
             point == 0xfeff or point == 0xfffe or point == 0xffff) control = true;
     }
-    if (scalar.len == 0 or control or std.mem.indexOfAny(u8, scalar, "[]{},:#\"\\") != null or
-        std.mem.indexOfScalar(u8, "'&*!|>%@`?", scalar[0]) != null or
+    if (scalar.len == 0 or control or std.mem.indexOfAny(u8, scalar, "[]{},?:#\"\\") != null or
+        std.mem.indexOfScalar(u8, "'&*!|>%@`", scalar[0]) != null or
         (scalar[0] == '-' and (scalar.len == 1 or std.ascii.isWhitespace(scalar[1]))) or
         std.ascii.isWhitespace(scalar[0]) or std.ascii.isWhitespace(scalar[scalar.len - 1]))
     {

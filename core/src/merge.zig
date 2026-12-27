@@ -2169,3 +2169,34 @@ test "independent scalar edits either preserve every value or block saving" {
         }
     }
 }
+
+test "merge does not turn a separator tab into a literal tab" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n  items: ";
+    // Rebuilding the sequence must not quote the first item as "x\t".
+    const base = header ++ "[x, y, z]\n";
+    const shorter = header ++ "[x, y z]\n";
+    const spaced = header ++ "[x\t, y, z]\n";
+    const built = try build(arena, base, shorter, spaced);
+    try testing.expectEqualStrings(shorter, try finish(arena, &built.plan));
+}
+
+test "merge rejects ambiguous YAML separators before applying either side" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const header = "--- !u!114 &1\nMonoBehaviour:\n";
+    const base = header ++ "  items: [a, b]\n";
+    // These indicators introduce YAML syntax, not values that can be copied verbatim.
+    try testing.expectError(error.MalformedInput, build(arena, base, header ++ "  items: [a, :b]\n", base));
+    try testing.expectError(error.MalformedInput, buildForReview(arena, base, base, header ++ "  items: [#a, b]\n", .{}));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  value: ,\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items: {a?: 1}\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items: {fil:ID: 0}\n"));
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, "--- !u!112 &1\n'Example:\n  a: 1\n"));
+    // A continuation belongs to the key's column, not a fixed distance from the dash.
+    try testing.expectError(error.InvalidMerge, validation.validate(arena, header ++ "  items:\n  -  key: 1\n    value: 2\n"));
+    try validation.validate(arena, header ++ "  items:\n  -  key: 1\n     value: [':b', '#a', ',', 'x? y']\n");
+}

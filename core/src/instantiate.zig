@@ -28,6 +28,16 @@ const Ctx = struct {
     remaining_bytes: usize = 16 * 1024 * 1024,
     remaining_documents: usize = 32768,
 
+    fn sourceBytes(self: *Ctx, guid: []const u8, side: model.SourceSide) !?[]const u8 {
+        if (self.chain.items.len >= model.max_prefab_nesting or inChain(self, guid)) return null;
+        if (self.assets.get(guid)) |bytes| return bytes;
+        // A nested source may be absent from the original documents. The
+        // extension needs its GUID to resolve the path before fetching it.
+        try self.guids.put(self.arena, guid, {});
+        try self.needed.put(self.arena, guid, side);
+        return null;
+    }
+
     fn parseSource(self: *Ctx, bytes: []const u8) !?[]model.Document {
         if (bytes.len > self.remaining_bytes) return error.ExpansionTooLarge;
         self.remaining_bytes -= bytes.len;
@@ -84,12 +94,8 @@ fn expandNode(ctx: *Ctx, node: *model.ObjectDiff, docs: *std.AutoHashMap(i64, *m
     }
     if (node.status != .added and node.status != .removed) return;
     const guid = node.source_guid orelse return;
-    if (ctx.chain.items.len >= model.max_prefab_nesting or inChain(ctx, guid)) return;
     const side: model.SourceSide = if (node.status == .added) .after else .before;
-    const bytes = ctx.assets.get(guid) orelse {
-        try ctx.needed.put(ctx.arena, guid, side);
-        return;
-    };
+    const bytes = try ctx.sourceBytes(guid, side) orelse return;
     const inst_doc = docs.get(node.file_id) orelse return;
 
     const src_docs = try ctx.parseSource(bytes) orelse return;
@@ -133,7 +139,6 @@ fn expandNode(ctx: *Ctx, node: *model.ObjectDiff, docs: *std.AutoHashMap(i64, *m
 
 fn expandModified(ctx: *Ctx, node: *model.ObjectDiff) !void {
     const guid = node.source_guid orelse return;
-    if (ctx.chain.items.len >= model.max_prefab_nesting or inChain(ctx, guid)) return;
     // Hierarchy changes belong to the containing scene, not the source prefab.
     const placement = @import("tree_hierarchy.zig").placementRows(node.overrides);
     if (placement.len == node.overrides.len) return;
@@ -142,10 +147,7 @@ fn expandModified(ctx: *Ctx, node: *model.ObjectDiff) !void {
     // Expansion applies both sets of overrides to a single source. For a
     // replacement, keep the reference change and the original override rows.
     if (diff_overrides.sourceChanged(before_inst, after_inst)) return;
-    const bytes = ctx.assets.get(guid) orelse {
-        try ctx.needed.put(ctx.arena, guid, .after);
-        return;
-    };
+    const bytes = try ctx.sourceBytes(guid, .after) orelse return;
     const src_before = try ctx.parseSource(bytes) orelse return;
     const src_after = try ctx.parseSource(bytes) orelse return;
     applyRemovedComponents(before_inst, src_before);
@@ -238,8 +240,14 @@ const Projection = enum { sole, modified };
 // A fileID that doesn't match directly belongs to a nested instance's namespace: Unity's nested
 // fileID is "instance fileID XOR source-internal fileID", so append the XOR-transformed mod to the
 // instance's m_Modifications tail to push it down (tail = outer wins last, same as the Inspector).
-// Returns the key set of mods that were applied or pushed down (for the leftover degraded view).
-fn applyModifications(ctx: *Ctx, inst_doc: *const model.Document, src_docs: []model.Document, source_guid: []const u8, mode: Projection) !AppliedSet {
+// A key belongs in the result only if the expanded view can replace the original row.
+fn applyModifications(
+    ctx: *Ctx,
+    inst_doc: *const model.Document,
+    src_docs: []model.Document,
+    source_guid: []const u8,
+    mode: Projection,
+) (std.mem.Allocator.Error || error{ExpansionTooLarge})!AppliedSet {
     const arena = ctx.arena;
     var applied: AppliedSet = .empty;
     var nested: std.ArrayList(prefab.Modification) = .empty;
@@ -252,40 +260,50 @@ fn applyModifications(ctx: *Ctx, inst_doc: *const model.Document, src_docs: []mo
             const target = modification.target orelse continue;
             const target_guid = target.guid orelse continue;
             if (!std.mem.eql(u8, target_guid, source_guid)) continue;
-            const effective_value = modification.effectiveValue() orelse continue;
             var handled = false;
             for (src_docs) |*doc| {
                 if (doc.file_id != target.file_id) continue;
                 if (!doc.stripped and doc.class_id != 1001) {
-                    handled = try setByPropertyPath(arena, doc.body, modification.property_path, effective_value, &ctx.remaining_slots, mode);
+                    handled = try setByPropertyPath(arena, doc.body, modification, &ctx.remaining_slots, mode);
                 }
                 break;
-            } else if (mode == .sole) {
-                // Only a one-sided diff expands nested instances recursively.
-                try nested.append(arena, modification);
+            } else if (modification.effectiveValue() != null) {
+                if (mode == .sole or modification.possibleNullReference() != null) try nested.append(arena, modification);
             }
             if (handled) try applied.put(arena, try modification.key(arena), {});
         }
     }
-    if (nested.items.len > 0 and try pushDown(arena, src_docs, nested.items)) {
+    if (nested.items.len == 0) return applied;
+    const instance = try pushDown(arena, src_docs, nested.items) orelse return applied;
+    if (mode == .sole) {
         for (nested.items) |modification| try applied.put(arena, try modification.key(arena), {});
+    } else {
+        // Only the base may know the field type. Keep the outer rows because
+        // projecting part of a modified instance could hide a removed override.
+        try ctx.chain.append(arena, source_guid);
+        defer _ = ctx.chain.pop();
+        const guid = prefab.sourceGuid(instance) orelse return applied;
+        const bytes = try ctx.sourceBytes(guid, .after) orelse return applied;
+        const docs = try ctx.parseSource(bytes) orelse return applied;
+        applyRemovedComponents(instance, docs);
+        _ = try applyModifications(ctx, instance, docs, guid, .modified);
     }
     return applied;
 }
 
-fn pushDown(arena: std.mem.Allocator, src_docs: []model.Document, mods: []const prefab.Modification) !bool {
+fn pushDown(arena: std.mem.Allocator, src_docs: []model.Document, mods: []const prefab.Modification) !?*const model.Document {
     // XOR converts an ID into a child's namespace, but cannot select the child.
     // Keep ambiguous rows on the parent instead of multiplying them at each level.
     var candidate: ?*model.Document = null;
     for (src_docs) |*doc| {
         if (doc.class_id != 1001 or doc.stripped) continue;
-        if (candidate != null) return false;
+        if (candidate != null) return null;
         candidate = doc;
     }
-    const instance = candidate orelse return false;
-    const guid = prefab.sourceGuid(instance) orelse return false;
-    const list = model.Node.get(instance.body.get("m_Modification"), "m_Modifications") orelse return false;
-    if (list.* != .seq) return false;
+    const instance = candidate orelse return null;
+    const guid = prefab.sourceGuid(instance) orelse return null;
+    const list = model.Node.get(instance.body.get("m_Modification"), "m_Modifications") orelse return null;
+    if (list.* != .seq) return null;
     // Copy the inherited prefix once. Appending the outer rows last preserves
     // Unity's precedence without retaining a full copy for every override.
     const combined = try arena.alloc(*model.Node, list.seq.len + mods.len);
@@ -294,7 +312,7 @@ fn pushDown(arena: std.mem.Allocator, src_docs: []model.Document, mods: []const 
         slot.* = try nestedRow(arena, mod.targetFileId() ^ instance.file_id, guid, mod);
     }
     list.seq = combined;
-    return true;
+    return instance;
 }
 
 fn nestedRow(arena: std.mem.Allocator, inner_id: i64, guid: []const u8, mod: prefab.Modification) !*model.Node {
@@ -314,10 +332,11 @@ fn nestedRow(arena: std.mem.Allocator, inner_id: i64, guid: []const u8, mod: pre
 
 // Only a successful write can replace the raw override row. Missing intermediate
 // fields must not turn an unbounded property path into a synthetic tree.
-fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, path: []const u8, value: *model.Node, remaining_slots: *usize, mode: Projection) !bool {
+fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, modification: prefab.Modification, remaining_slots: *usize, mode: Projection) !bool {
+    const value = modification.effectiveValue() orelse return false;
     if (value.* != .scalar and value.* != .ref) return false;
     var cur = body;
-    var it = std.mem.splitScalar(u8, path, '.');
+    var it = std.mem.splitScalar(u8, modification.property_path, '.');
     while (it.next()) |seg| {
         if (seg.len == 0) return false;
         if (cur.* == .seq and std.mem.eql(u8, seg, "Array")) {
@@ -352,6 +371,10 @@ fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, path: []const 
             }
         }
         if (it.peek() == null) {
+            // The original rows share this node if full expansion is impossible.
+            if (cur.* == .ref) {
+                if (modification.possibleNullReference()) |ref| value.* = .{ .ref = ref };
+            }
             // Projected values cannot show that inheritance was switched off.
             // Keep the original override when it equals the source value.
             if (mode == .modified and model.Node.eql(cur, value)) return false;
@@ -676,25 +699,25 @@ test "instantiate: setByPropertyPath handles nested and array paths" {
     var value = model.Node{ .scalar = "9" };
 
     var remaining_slots: usize = 4;
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_LocalScale.y", &value, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_LocalScale.y", &value, null), &remaining_slots, .sole));
     const scale = model.findValue(docs[0].body.map, "m_LocalScale").?;
     try testing.expectEqualStrings("9", scale.get("y").?.scalar);
 
     // Array.data[i] path (leaf replacement).
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[1]", &value, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[1]", &value, null), &remaining_slots, .sole));
     const mats = model.findValue(docs[0].body.map, "m_Materials").?;
     try testing.expectEqualStrings("9", mats.seq[1].scalar);
 
     // A missing path and an out-of-range index are no-ops (no panic).
-    try testing.expect(!try setByPropertyPath(arena, docs[0].body, "m_Missing.x", &value, &remaining_slots, .sole));
-    try testing.expect(!try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[99]", &value, &remaining_slots, .sole));
+    try testing.expect(!try setByPropertyPath(arena, docs[0].body, .init(null, "m_Missing.x", &value, null), &remaining_slots, .sole));
+    try testing.expect(!try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[99]", &value, null), &remaining_slots, .sole));
 
     var size = model.Node{ .scalar = "3" };
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.size", &size, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.size", &size, null), &remaining_slots, .sole));
     try testing.expectEqual(@as(usize, 3), model.findValue(docs[0].body.map, "m_Materials").?.seq.len);
 
     var speed = model.Node{ .scalar = "9" };
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[2].speed", &speed, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[2].speed", &speed, null), &remaining_slots, .sole));
     try testing.expectEqualStrings("9", model.findValue(docs[0].body.map, "m_Materials").?.seq[2].get("speed").?.scalar);
 }
 
@@ -782,6 +805,60 @@ test "instantiate: structural override replacements survive expansion without ex
             }
         }
     }
+}
+
+test "instantiate: cleared references and empty strings keep their source types" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var assets: Assets = .empty;
+    try assets.put(arena, "src", "--- !u!114 &5\nMonoBehaviour:\n  targets:\n  - {fileID: 5}\n  note: ready\n  priority: 2\n");
+    const header = "--- !u!1001 &1\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: src, type: 3}\n  m_Modification:\n    m_Modifications:";
+    const target = "\n    - target: {fileID: 5, guid: src, type: 3}\n      propertyPath: ";
+    // Unity writes the same pair for both edits. Only the source can tell them apart.
+    const clear = "\n      value:\n      objectReference: {fileID: 0}";
+    const before = header ++ " []\n";
+    const changes = header ++ target ++ "targets.Array.data[0]" ++ clear ++ target ++ "note" ++ clear;
+    const after = changes ++ "\n";
+    const diff = try root.diffBytesWithAssets(arena, before, after, &assets);
+    const rows = diff.roots[0].overrides;
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqualStrings("Targets[0]", rows[0].label);
+    try testing.expectEqual(model.Ref{ .file_id = 0 }, model.Node.asRef(rows[0].after));
+    try testing.expectEqualStrings("", rows[1].after.?.scalar);
+
+    // An explicit override equal to its source keeps the original override rows.
+    const explicit = changes ++ target ++ "priority\n      value: 2\n";
+    const reverse = try root.diffBytesWithAssets(arena, explicit, before, &assets);
+    const removed = reverse.roots[0].overrides;
+    try testing.expectEqual(model.Status.removed, removed[0].status);
+    try testing.expectEqual(model.Ref{ .file_id = 0 }, model.Node.asRef(removed[0].before));
+    const unresolved = try root.diffBytes(arena, before, after);
+    try testing.expectEqualStrings("", unresolved.roots[0].overrides[0].after.?.scalar);
+}
+
+test "instantiate: a modified variant can clear a reference inherited through another variant" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var assets: Assets = .empty;
+    try assets.put(arena, "middle", "--- !u!1001 &100\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: base, type: 3}\n  m_Modification:\n    m_Modifications: []\n");
+    const header = "--- !u!1001 &1\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: middle, type: 3}\n  m_Modification:\n    m_Modifications:";
+    const before = header ++ " []\n";
+    // Only the base knows that the target (100 XOR 5) holds a reference.
+    const after = header ++ "\n    - target: {fileID: 97, guid: middle, type: 3}\n      propertyPath: asset\n      value:\n      objectReference: {fileID: 0}\n";
+    const partial = try root.diffBytesWithAssets(arena, before, after, &assets);
+    try testing.expectEqualStrings("", partial.roots[0].overrides[0].after.?.scalar);
+    try testing.expectEqual(1, partial.needed_sources.len);
+    try testing.expectEqualStrings("base", partial.needed_sources[0].guid);
+    try testing.expectEqual(model.SourceSide.after, partial.needed_sources[0].side);
+    try testing.expectEqualStrings("base", partial.unresolved_guids[partial.unresolved_guids.len - 1]);
+
+    try assets.put(arena, "base", "--- !u!114 &5\nMonoBehaviour:\n  asset: {fileID: 5}\n");
+    const diff = try root.diffBytesWithAssets(arena, before, after, &assets);
+    try testing.expectEqual(0, diff.needed_sources.len);
+    try testing.expectEqual(1, diff.roots[0].overrides.len);
+    try testing.expectEqual(model.Ref{ .file_id = 0 }, model.Node.asRef(diff.roots[0].overrides[0].after));
 }
 
 test "instantiate: resolving a source cannot hide changes to an out-of-range item" {

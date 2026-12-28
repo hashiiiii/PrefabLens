@@ -325,6 +325,41 @@ test "diff: dictionary fields outside the key and value survive comparison and e
     }
 }
 
+test "diff: added and removed entries with only empty collections remain visible" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const before =
+        \\--- !u!114 &1
+        \\MonoBehaviour:
+        \\  rows: []
+        \\  items:
+        \\  - first: Enemy
+        \\    second: {}
+    ;
+    const after =
+        \\--- !u!114 &1
+        \\MonoBehaviour:
+        \\  rows:
+        \\  - tags: []
+        \\  items: []
+        \\  stats: {m_Keys: [], m_Values: []}
+    ;
+
+    // A row with no tags still occupies a slot, and an empty value still belongs to its key.
+    const fields = findDoc(try compute(arena, before, after), 1).?.component.fields;
+    try testing.expectEqual(3, fields.len);
+    try testing.expectEqualStrings("Rows[0].Tags", fields[0].path);
+    try testing.expectEqual(model.Status.added, fields[0].status);
+    try testing.expectEqualStrings("[]", fields[0].after.?.scalar);
+    try testing.expectEqualStrings("Items[Enemy]", fields[1].path);
+    try testing.expectEqual(model.Status.removed, fields[1].status);
+    try testing.expectEqualStrings("{}", fields[1].before.?.scalar);
+    try testing.expectEqualStrings("Stats", fields[2].path);
+    try testing.expectEqualStrings("{}", fields[2].after.?.scalar);
+    try testing.expectEqual(model.Status.unchanged, findDoc(try compute(arena, after, after), 1).?.component.status);
+}
+
 test "diff: dictionary reorder without value change is hidden" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -713,6 +748,10 @@ fn appendLeaf(arena: std.mem.Allocator, out: *std.ArrayList(FieldDiff), path: []
     });
 }
 
+// Empty collections have no child to carry the addition or removal into a report.
+const empty_map = Node{ .scalar = "{}" };
+const empty_sequence = Node{ .scalar = "[]" };
+
 // Expand an added/removed subtree into leaves. A vector-like map collapses to one row.
 fn flattenSubtree(
     arena: std.mem.Allocator,
@@ -724,6 +763,7 @@ fn flattenSubtree(
     switch (dictionary.detect(node, node, node)) {
         .shape => |shape| {
             if ((try dictionary.entries(arena, node, shape))) |list| {
+                if (list.len == 0) try appendLeaf(arena, out, prefix, status, &empty_map);
                 for (list) |entry| {
                     try flattenEntry(arena, out, try dictionary.keyPath(arena, prefix, entry.key), entry, shape, status);
                 }
@@ -735,15 +775,19 @@ fn flattenSubtree(
     }
     switch (node.*) {
         .map => |entries| {
+            if (entries.len == 0) return appendLeaf(arena, out, prefix, status, &empty_map);
             if (isVectorMap(entries)) {
                 try appendLeaf(arena, out, prefix, status, try vectorNode(arena, entries));
                 return;
             }
             for (entries) |e| try flattenSubtree(arena, out, try joinKey(arena, prefix, e.key), e.value, status);
         },
-        .seq => |items| for (items, 0..) |it, i| {
-            const path = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ prefix, i });
-            try flattenSubtree(arena, out, path, it, status);
+        .seq => |items| {
+            if (items.len == 0) return appendLeaf(arena, out, prefix, status, &empty_sequence);
+            for (items, 0..) |it, i| {
+                const path = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ prefix, i });
+                try flattenSubtree(arena, out, path, it, status);
+            }
         },
         else => try appendLeaf(arena, out, prefix, status, node),
     }

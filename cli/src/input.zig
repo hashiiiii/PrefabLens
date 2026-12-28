@@ -91,6 +91,7 @@ pub fn readWorktree(io: std.Io, arena: std.mem.Allocator, repo_dir: []const u8, 
 
 /// Repository-relative paths changed between before_ref and after_ref. An empty after_ref selects the working tree.
 /// Untracked files are excluded, as with `git diff --name-only`.
+/// List both sides of a rename because each path is compared and filtered independently.
 /// The -z flag separates paths with NUL bytes and disables Git's path quoting, preserving non-ASCII names as UTF-8.
 pub fn changedPaths(
     io: std.Io,
@@ -104,7 +105,7 @@ pub fn changedPaths(
     try env.put("LC_ALL", "C");
     try env.put("LANG", "C");
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ "git", "diff", "--name-only", "-z", "--end-of-options", before_ref });
+    try argv.appendSlice(arena, &.{ "git", "diff", "--name-only", "--no-renames", "-z", "--end-of-options", before_ref });
     if (after_ref.len != 0) try argv.append(arena, after_ref);
     // The trailing "--" prevents Git from treating an invalid ref as a working-tree path.
     // For example, an existing Note.txt passed as a ref must fail revision lookup instead of filtering the diff.

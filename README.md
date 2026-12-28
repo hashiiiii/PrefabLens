@@ -162,12 +162,12 @@ Each clone still needs the Git configuration from setup.
 For repository-wide dependency validation and interactive resolution of content and structural conflicts, select the full merge strategy:
 
 ```bash
-prefablens setup-merge --local
-git config --local --replace-all pull.twohead prefablens
+prefablens setup-merge --local --strategy
 git merge origin/main
 ```
 
-`pull.twohead` selects PrefabLens as the default strategy.  
+With `--strategy`, PrefabLens checks that Git can run `git-merge-prefablens` before changing any settings.
+It sets `pull.twohead=prefablens` to make PrefabLens the default merge strategy for this clone.
 This setting also affects pull, rebase, and cherry-pick.  
 You can also select the strategy explicitly for one merge with `git merge -s prefablens origin/main`.  
 See [merge behavior](docs/cli.md#merge-behavior) for operation-specific details and inherited Git settings.

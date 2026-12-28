@@ -84,7 +84,7 @@ PREFABLENS_TEST_ALT_BIN_DIR="$PWD/../zig-out/test-alternate-bin" \
 
 The headless test project compiles the package against small Unity API stubs and runs the C# tests with real native CLI binaries.  
 It does not cover Unity's actual Editor runtime.  
-For that, open the package in Unity 2022.3 or later, set `PREFABLENS_TEST_BIN_DIR` and `PREFABLENS_TEST_ALT_BIN_DIR` in the Unity process environment, then run the EditMode tests in `editor/Tests/Editor/`.
+To run the tests in `editor/Tests/Editor/`, [install the local package and enable its EditMode tests](../editor/DotNetTests~/README.md#run-editmode-tests-in-unity) in a Unity test project. Set both CLI directory variables when you launch Unity.
 
 CI runs CSharpier and the headless .NET tests on Windows, macOS, and Linux.  
 It does not run the EditMode tests inside Unity; see the `editor_native` and `editor` jobs in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).

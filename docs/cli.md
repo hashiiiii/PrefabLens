@@ -24,9 +24,12 @@ prefablens --project Game Game/Assets/Foo.prefab
 prefablens --open main
 ```
 
-In Git mode, bulk mode includes changed tracked files and excludes untracked files.  
-An explicit path is compared even if its content is not UnityYAML; binary-serialized assets produce an empty diff.  
-Bulk mode also checks content and skips binary candidates.
+Without a path, the CLI checks changed tracked files with supported extensions and excludes untracked files.
+In bulk mode, the CLI skips a file if neither version has a UnityYAML header.
+If you specify a path or compare two files directly, the CLI parses both versions without this check.
+
+If the CLI encounters invalid UTF-8 or a NUL byte while parsing either version, the entire command exits 1 without writing a diff, even with `--json`.
+For example, when you convert a binary `.asset` file to UnityYAML, bulk mode recognizes the new version but can fail on a NUL byte in the old one.
 
 ### Operands
 
@@ -66,9 +69,21 @@ Supported extensions are `.prefab`, `.unity`, `.asset`, `.mat`, `.anim`, `.contr
 The default output is a semantic tree.  
 Colors are enabled when standard output is a terminal; use `--color` to force them when output is redirected or `--no-color` to disable them.
 
-`--open` uses the first nonempty value of `TMPDIR` and `TEMP`, or `/tmp` if neither is set.  
-The report name is `prefablens-<stem>-<millis>.html`.  
+If no files qualify in bulk mode, the CLI exits 0. With `--json` it prints `[]`. All other modes print `no Unity YAML changes`, even with `--html` or `--open`. The CLI does not generate a report or launch a browser.
+
+`--open` uses the first nonempty value of `TMPDIR` and `TEMP`, or `/tmp` if both are empty or unset.
+The report name is `prefablens-<stem>-<random-hex>.html`. The stem is `report` in bulk mode or the name of the file being compared (the second file for a direct comparison) without its extension.
 If the report is written but the browser cannot open, the CLI prints a warning and exits 0.
+
+### Reading the hierarchy
+
+Look under **Hierarchy** for changes to an object's parent or position:
+
+- **Parent** shows the old and new parents. The object appears under its new parent in the tree.
+- **Sibling Index** shows a change in the order of siblings or scene roots.
+- **Component Index** shows a change in component order on a GameObject. The label includes the component type and file ID so you can distinguish components of the same type.
+
+Adding or removing an item can shift the indices of its neighbors. The CLI does not report those shifts as moves if the relative order stays the same.
 
 ### GUID resolution
 
@@ -93,7 +108,12 @@ Without `--project`, a direct two-file comparison does not search at all. A Git 
 
 Expected runtime errors print one line to standard error. An uncaught Zig trace indicates an internal error.
 
-Input files are limited to 64 mebibytes each. Git subprocesses time out after 60 seconds. A timeout returns exit 1.
+Input files are limited to 64 MiB each. The CLI exits 1 if it finds duplicate YAML keys, duplicate Unity file IDs, or a cycle in the Unity hierarchy.
+Git subprocesses time out after 60 seconds. A timeout returns exit 1.
+
+When expanding prefab instances, the CLI parses at most 16 MiB of source prefab data and 32,768 YAML documents per file comparison.
+Each parse counts toward both totals, including repeated uses of the same prefab and both sides of a modified instance.
+If either limit is exceeded, the CLI exits 1. To skip prefab expansion and the GUID scan, remove `--project DIR` if present and retry with `--no-project`.
 
 ## Git merge integration
 
@@ -147,7 +167,7 @@ To select the full strategy for this clone, add `--strategy` to `prefablens setu
 This writes `pull.twohead=prefablens` in the selected Git configuration scope, replacing duplicate values there.  
 Without `--strategy`, the command leaves existing `pull.twohead` values unchanged and adds none when absent.
 
-The equivalent local Git command is:
+If you have already set up the driver and merge tool, you can set `pull.twohead` directly. Unlike `setup-merge --strategy`, this command does not check the strategy helper:
 
 ```sh
 git config --local --replace-all pull.twohead prefablens
@@ -241,8 +261,10 @@ If the user quits, the tool fails to launch, or the UI is interrupted, the worki
 
 The hierarchy lists conflicts in navigation order.  
 Select an **Ours** or **Theirs** value to preview it, then press **Enter** to choose it.  
-Select **Result** and press **Enter** to edit a custom value.  
-Until a source is chosen or Result is edited, Result stays blank.  
+For grouped conflicts, such as a Transform's rotation and Euler hint, choose **Ours** or **Theirs** for the whole group. You cannot edit **Result** for these groups.
+
+For conflicts that allow custom values, select **Result** and press **Enter** to edit the value.
+Until you choose a source or edit the value, Result stays blank.
 Required fields stay unresolved until they have a choice, even when other fields have automatic values.  
 Choices remain pending until all required fields in the group are resolved.
 
@@ -401,9 +423,12 @@ The full action list by context is:
 While editing Result, only `content` bindings apply; printable shortcuts are entered as text.  
 Dialogs use only `dialog` bindings.  
 The `complete` action activates Complete only when that control has focus.  
-A missing keymap file uses the embedded initial shortcuts.  
-Invalid configuration reports the path and affected entry; JSON syntax errors include a line and column.  
-Configuration errors prevent interactive resolution and return 2.  
+
+If the keymap file is missing, the CLI uses the embedded initial shortcuts.
+If the keymap is invalid, the CLI reports the path and affected entry. JSON syntax errors include a line and column.
+
+An invalid keymap prevents interactive resolution. `mergetool` exits 2 without writing to `$MERGED`.
+In an interactive terminal, `merge-strategy` loads the keymap after updating the index and working tree. If the keymap is invalid, it exits 1 and leaves conflicts unresolved.
 Headless merges do not load the keymap.
 
 A key can be one Unicode character or a named key, with optional `Shift`, `Ctrl`, `Alt`, `Super`, `Meta`, or `Hyper` modifiers.  

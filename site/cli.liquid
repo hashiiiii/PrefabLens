@@ -28,11 +28,11 @@ layout: layout.liquid
 
 <h2 id="git-merge"><a href="#git-merge">Git merge</a></h2>
 <p>
-  With Git 2.45 or later, run these commands in your repository to enable the full merge strategy:
+  With Git 2.45 or later, run this command in your repository to enable the full merge strategy:
 </p>
-<pre><code>prefablens setup-merge --local
-git config --local --replace-all pull.twohead prefablens</code></pre>
+<pre><code>prefablens setup-merge --local --strategy</code></pre>
 <p>
+  PrefabLens checks that Git can run <code>git-merge-prefablens</code> before changing any settings.
   During <code>git merge</code> in an interactive terminal, PrefabLens merges compatible changes and
   opens its resolver for UnityYAML conflicts that need your input.
 </p>

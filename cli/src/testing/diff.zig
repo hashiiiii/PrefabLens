@@ -4,6 +4,7 @@ const testing = std.testing;
 const diff = @import("../diff.zig");
 const run = diff.run;
 const writeReportFile = diff.writeReportFile;
+const gitOk = @import("git.zig").gitOk;
 const version = @import("build_options").version;
 
 test "writeReportFile writes the html into the given directory" {
@@ -53,6 +54,32 @@ test "run: bulk mode diffs every changed Unity file and skips others" {
     try testing.expect(std.mem.indexOf(u8, text, "Foo.prefab") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Note.txt") == null);
     try testing.expect(std.mem.indexOf(u8, text, "Hp: 1 → 2") != null);
+}
+
+test "run: bulk diff reports a Unity file renamed to an unsupported extension" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Before.mat", .data = "--- !u!21 &1\nMaterial:\n  m_Name: Sample\n" });
+    try gitInit(arena, dir);
+    try gitOk(testing.io, arena, dir, &.{ "config", "diff.renames", "true" });
+    try gitOk(testing.io, arena, dir, &.{ "mv", "Before.mat", "After.txt" });
+    try gitOk(testing.io, arena, dir, &.{ "commit", "-qm", "rename" });
+
+    var out = std.Io.Writer.Allocating.init(arena);
+    var err = std.Io.Writer.Allocating.init(arena);
+    const code = try run(testing.io, arena, &.{ "--project", dir, "--json", "HEAD~1", "HEAD" }, &out.writer, &err.writer, false, null);
+    try testing.expectEqual(@as(u8, 0), code);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, out.written(), .{});
+    const entries = parsed.value.array.items;
+    // Filtering the destination must still leave the Unity file's removal visible.
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings("Before.mat", entries[0].object.get("path").?.string);
+    const material = entries[0].object.get("diff").?.object.get("loose").?.array.items[0];
+    try testing.expectEqualStrings("removed", material.object.get("status").?.string);
 }
 
 test "run: bulk mode with no matching files reports and exits 0" {

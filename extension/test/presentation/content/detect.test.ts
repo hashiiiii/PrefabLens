@@ -258,6 +258,27 @@ const REACT_FIXTURE = `
 test.describe("scanUnityFiles (React UI)", () => {
   useDom();
 
+  test("finds the Unity file and page anchor on a commit without diff region IDs", () => {
+    // In hashiiiii/unity-yaml-playground@3d3e2a7 only the heading link carries the diff ID.
+    document.body.innerHTML = `
+      <div id="diff-content-parent" tabindex="-1">
+        <div role="region" aria-labelledby="heading-_r_h_" class="position-relative">
+          <div class="diffHeaderWrapper__EHUZul">
+            <div class="diff-file-header__CV6GPS">
+              <h3 id="heading-_r_h_" class="file-name__8GKEHg">
+                <a href="#diff-9f668ecdb86e02f8717fba11747dcda34b254d429719cb92c802806e4e859955"><code>‎Assets/Cylinder.prefab‎</code></a>
+              </h3>
+            </div>
+          </div>
+          <div class="border position-relative rounded-bottom-2"></div>
+        </div>
+      </div>
+    `;
+
+    expect(scanUnityFiles(document).map((entry) => entry.path)).toEqual(["Assets/Cylinder.prefab"]);
+    expect(findGlobalAnchor(document)).toBe(document.querySelector("#diff-content-parent"));
+  });
+
   test("finds Unity files by header text and removes bidi marks", () => {
     document.body.innerHTML = REACT_FIXTURE;
     const entries = scanUnityFiles(document);

@@ -23,6 +23,9 @@ function decodeRef(s: string): string {
 
 const BIDI_MARKS = /[‎‏]/g;
 const REACT_LIST_SELECTOR = '[data-testid="virtualized-diffs-list"], [data-testid="progressive-diffs-list"]';
+// Commit pages label file regions by their headings and omit the diff IDs used on pull requests.
+const REACT_REGION_SELECTOR =
+  'div[role="region"][id^="diff-"], #diff-content-parent div[role="region"][aria-labelledby]';
 
 function classicGlobalAnchor(root: ParentNode, fallback: Element): Element {
   const firstFile = root.querySelector<HTMLElement>(".file-header[data-path]")?.closest(".file");
@@ -43,7 +46,7 @@ export function findGlobalAnchor(root: ParentNode): Element | null {
   const classicFile = classicUnity?.closest(".file");
   if (classicFile) return classicGlobalAnchor(root, classicFile);
 
-  const reactList = root.querySelector(REACT_LIST_SELECTOR);
+  const reactList = root.querySelector(REACT_LIST_SELECTOR) ?? root.querySelector("#diff-content-parent");
   if (!reactList) return null;
   const hasUnity = [...root.querySelectorAll<HTMLAnchorElement>('a[href^="#diff-"]')].some((link) => {
     const path = (link.querySelector("code")?.textContent ?? link.textContent ?? "").replace(BIDI_MARKS, "").trim();
@@ -130,7 +133,7 @@ function ensureReactRawHideStyle(doc: Document): void {
 // React diff UI: hashed CSS modules force role/id and class-prefix anchors. The body class is unstable.
 function scanReact(root: ParentNode): FileEntry[] {
   const out: FileEntry[] = [];
-  for (const region of root.querySelectorAll<HTMLElement>('div[role="region"][id^="diff-"]')) {
+  for (const region of root.querySelectorAll<HTMLElement>(REACT_REGION_SELECTOR)) {
     const header = region.querySelector<HTMLElement>('[class*="diff-file-header"]');
     // Every DOM mutation scans all diff regions. Skip attached headers before walking their text again.
     if (!header || header.hasAttribute("data-prefablens")) continue;

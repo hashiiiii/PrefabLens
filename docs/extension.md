@@ -18,15 +18,22 @@ To try the interface without connecting to GitHub, use the [interactive demo](ht
    The page-wide view preference is saved in Chrome.  
    A file-level choice applies to that file on the current diff page; selecting a page-wide view applies it to all matching files.
 
-The extension runs on `github.com` and requests file contents and pull request metadata from GitHub.  
-Its semantic diff engine runs in the browser.  
-GitHub Device Flow requests the `repo` OAuth scope.  
-The token and view preference stay in Chrome storage; the extension sends requests only to GitHub and does not send data to a PrefabLens server.  
-See the [privacy policy](../PRIVACY.md) for details.
+### Supported Comparisons
 
-The extension detects UnityYAML files on pull request file diffs, commit diffs, and same-repository three-dot compare pages (`base...head`).  
-Compare pages with `owner:branch` refs are unsupported.  
-A file must be a text-based Unity asset to produce a semantic diff.
+The extension runs on `github.com`. A file must be a text-based Unity asset to produce a semantic diff.
+
+- **Pull request:** Semantic view shows changes from the merge base of the two branches to the head of the pull request.
+- **Single commit:** Semantic view compares the commit with its first parent. For an initial commit, files appear as additions.
+- **Compare page:** Semantic view supports three-dot comparisons (`base...head`) within the same repository. It does not support `owner:branch` refs.
+
+If you select a commit range on a pull request (`changes/A..B`), **Semantic** still shows the full pull request diff for each displayed file. Switch to **Raw** to review only the selected range.
+
+### GitHub Access
+
+GitHub Device Flow requests the `repo` OAuth scope.
+Once you sign in, the extension can load diffs in the background when you open any pull request tab, even in **Raw** view. It does this for up to 100 changed files with supported extensions per pull request.
+The extension computes diffs in your browser, stores the token and view preference in Chrome, and sends requests only to GitHub.
+See the [privacy policy](../PRIVACY.md) for details on what the extension fetches and caches.
 
 ## Troubleshooting
 

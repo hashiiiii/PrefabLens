@@ -252,15 +252,14 @@ fn applyModifications(ctx: *Ctx, inst_doc: *const model.Document, src_docs: []mo
             const target = modification.target orelse continue;
             const target_guid = target.guid orelse continue;
             if (!std.mem.eql(u8, target_guid, source_guid)) continue;
-            const effective_value = modification.effectiveValue() orelse continue;
             var handled = false;
             for (src_docs) |*doc| {
                 if (doc.file_id != target.file_id) continue;
                 if (!doc.stripped and doc.class_id != 1001) {
-                    handled = try setByPropertyPath(arena, doc.body, modification.property_path, effective_value, &ctx.remaining_slots, mode);
+                    handled = try setByPropertyPath(arena, doc.body, modification, &ctx.remaining_slots, mode);
                 }
                 break;
-            } else if (mode == .sole) {
+            } else if (mode == .sole and modification.effectiveValue() != null) {
                 // Only a one-sided diff expands nested instances recursively.
                 try nested.append(arena, modification);
             }
@@ -314,10 +313,11 @@ fn nestedRow(arena: std.mem.Allocator, inner_id: i64, guid: []const u8, mod: pre
 
 // Only a successful write can replace the raw override row. Missing intermediate
 // fields must not turn an unbounded property path into a synthetic tree.
-fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, path: []const u8, value: *model.Node, remaining_slots: *usize, mode: Projection) !bool {
+fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, modification: prefab.Modification, remaining_slots: *usize, mode: Projection) !bool {
+    const value = modification.effectiveValue() orelse return false;
     if (value.* != .scalar and value.* != .ref) return false;
     var cur = body;
-    var it = std.mem.splitScalar(u8, path, '.');
+    var it = std.mem.splitScalar(u8, modification.property_path, '.');
     while (it.next()) |seg| {
         if (seg.len == 0) return false;
         if (cur.* == .seq and std.mem.eql(u8, seg, "Array")) {
@@ -352,6 +352,12 @@ fn setByPropertyPath(arena: std.mem.Allocator, body: *model.Node, path: []const 
             }
         }
         if (it.peek() == null) {
+            // Unity also writes a zero objectReference for empty strings. Only
+            // a reference field disambiguates the pair. The original diff rows
+            // share this node if another override prevents full expansion.
+            if (cur.* == .ref and value.* == .scalar and value.scalar.len == 0) {
+                if (model.Node.asRef(modification.object_reference)) |ref| value.* = .{ .ref = ref };
+            }
             // Projected values cannot show that inheritance was switched off.
             // Keep the original override when it equals the source value.
             if (mode == .modified and model.Node.eql(cur, value)) return false;
@@ -676,25 +682,25 @@ test "instantiate: setByPropertyPath handles nested and array paths" {
     var value = model.Node{ .scalar = "9" };
 
     var remaining_slots: usize = 4;
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_LocalScale.y", &value, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_LocalScale.y", &value, null), &remaining_slots, .sole));
     const scale = model.findValue(docs[0].body.map, "m_LocalScale").?;
     try testing.expectEqualStrings("9", scale.get("y").?.scalar);
 
     // Array.data[i] path (leaf replacement).
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[1]", &value, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[1]", &value, null), &remaining_slots, .sole));
     const mats = model.findValue(docs[0].body.map, "m_Materials").?;
     try testing.expectEqualStrings("9", mats.seq[1].scalar);
 
     // A missing path and an out-of-range index are no-ops (no panic).
-    try testing.expect(!try setByPropertyPath(arena, docs[0].body, "m_Missing.x", &value, &remaining_slots, .sole));
-    try testing.expect(!try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[99]", &value, &remaining_slots, .sole));
+    try testing.expect(!try setByPropertyPath(arena, docs[0].body, .init(null, "m_Missing.x", &value, null), &remaining_slots, .sole));
+    try testing.expect(!try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[99]", &value, null), &remaining_slots, .sole));
 
     var size = model.Node{ .scalar = "3" };
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.size", &size, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.size", &size, null), &remaining_slots, .sole));
     try testing.expectEqual(@as(usize, 3), model.findValue(docs[0].body.map, "m_Materials").?.seq.len);
 
     var speed = model.Node{ .scalar = "9" };
-    try testing.expect(try setByPropertyPath(arena, docs[0].body, "m_Materials.Array.data[2].speed", &speed, &remaining_slots, .sole));
+    try testing.expect(try setByPropertyPath(arena, docs[0].body, .init(null, "m_Materials.Array.data[2].speed", &speed, null), &remaining_slots, .sole));
     try testing.expectEqualStrings("9", model.findValue(docs[0].body.map, "m_Materials").?.seq[2].get("speed").?.scalar);
 }
 
@@ -782,6 +788,36 @@ test "instantiate: structural override replacements survive expansion without ex
             }
         }
     }
+}
+
+test "instantiate: cleared references and empty strings keep their source types" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var assets: Assets = .empty;
+    try assets.put(arena, "src", "--- !u!114 &5\nMonoBehaviour:\n  targets:\n  - {fileID: 5}\n  note: ready\n  priority: 2\n");
+    const header = "--- !u!1001 &1\nPrefabInstance:\n  m_SourcePrefab: {fileID: 100100000, guid: src, type: 3}\n  m_Modification:\n    m_Modifications:";
+    const target = "\n    - target: {fileID: 5, guid: src, type: 3}\n      propertyPath: ";
+    // Unity writes the same pair for both edits. Only the source can tell them apart.
+    const clear = "\n      value:\n      objectReference: {fileID: 0}";
+    const before = header ++ " []\n";
+    const changes = header ++ target ++ "targets.Array.data[0]" ++ clear ++ target ++ "note" ++ clear;
+    const after = changes ++ "\n";
+    const diff = try root.diffBytesWithAssets(arena, before, after, &assets);
+    const rows = diff.roots[0].overrides;
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqualStrings("Targets[0]", rows[0].label);
+    try testing.expectEqual(model.Ref{ .file_id = 0 }, model.Node.asRef(rows[0].after));
+    try testing.expectEqualStrings("", rows[1].after.?.scalar);
+
+    // An explicit override equal to its source keeps the original override rows.
+    const explicit = changes ++ target ++ "priority\n      value: 2\n";
+    const reverse = try root.diffBytesWithAssets(arena, explicit, before, &assets);
+    const removed = reverse.roots[0].overrides;
+    try testing.expectEqual(model.Status.removed, removed[0].status);
+    try testing.expectEqual(model.Ref{ .file_id = 0 }, model.Node.asRef(removed[0].before));
+    const unresolved = try root.diffBytes(arena, before, after);
+    try testing.expectEqualStrings("", unresolved.roots[0].overrides[0].after.?.scalar);
 }
 
 test "instantiate: resolving a source cannot hide changes to an out-of-range item" {

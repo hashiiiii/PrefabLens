@@ -21,7 +21,7 @@ pub const Modification = struct {
             .target = target,
             .property_path = property_path,
             .value = value,
-            .object_reference = setObjectReference(raw_object_reference),
+            .object_reference = raw_object_reference,
         };
     }
 
@@ -39,7 +39,7 @@ pub const Modification = struct {
     }
 
     pub fn effectiveValue(self: Modification) ?*Node {
-        return self.object_reference orelse self.value;
+        return setObjectReference(self.object_reference) orelse self.value;
     }
 
     pub fn key(self: Modification, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {

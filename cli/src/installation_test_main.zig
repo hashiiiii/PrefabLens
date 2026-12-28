@@ -65,6 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
     const system_exec_path = merge_git.trim(try git.output(&.{"--exec-path"}));
     const clean_path = try cleanPath(git, system_exec_path);
     const ctx: Context = .{ .git = git, .scratch = scratch, .artifacts = artifacts, .clean_path = clean_path };
+    try redirectedOutput(ctx);
     var failures: usize = 0;
     for (setup_cases) |case| {
         if (case.symlinks and builtin.os.tag == .windows) continue;
@@ -138,6 +139,29 @@ const Context = struct {
         return env;
     }
 };
+
+fn redirectedOutput(ctx: Context) !void {
+    const io = ctx.git.io;
+    const path = try std.fs.path.join(ctx.git.arena, &.{ ctx.scratch, "output.log" });
+    const log = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true });
+    defer log.close(io);
+    // A shell can redirect several commands to the same log. Each command must continue where the last one stopped.
+    try log.writeStreamingAll(io, "first line\n");
+    for ([_][]const u8{ "--version", "--not-an-option" }, [_]u8{ 0, 2 }) |arg, code| {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ ctx.artifacts[0], arg },
+            .stdout = .{ .file = log },
+            .stderr = .{ .file = log },
+        });
+        defer child.kill(io);
+        const term = try child.wait(io);
+        try t.require(term == .exited and term.exited == code, "The redirected command returned an unexpected exit code.");
+    }
+    var buffer: [256]u8 = undefined;
+    const bytes = buffer[0..try log.readPositionalAll(io, &buffer, 0)];
+    try t.require(std.mem.startsWith(u8, bytes, "first line\nprefablens "), "Redirected CLI output overwrote the previous line.");
+    try t.require(std.mem.endsWith(u8, bytes, "\nerror: unknown flag (see --help)\n"), "The redirected error did not follow the version.");
+}
 
 fn cleanPath(git: Git, exec_path: []const u8) ![]const u8 {
     var clean: std.ArrayList(u8) = .empty;

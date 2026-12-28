@@ -42,6 +42,12 @@ pub const Modification = struct {
         return setObjectReference(self.object_reference) orelse self.value;
     }
 
+    // Unity writes this pair for both an empty string and a cleared reference.
+    pub fn possibleNullReference(self: Modification) ?model.Ref {
+        const scalar = Node.asScalar(self.effectiveValue()) orelse return null;
+        return if (scalar.len == 0) Node.asRef(self.object_reference) else null;
+    }
+
     pub fn key(self: Modification, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
         const guid = self.targetGuid();
         return std.fmt.allocPrint(arena, "{d}:{d}:{s}{s}", .{ self.targetFileId(), guid.len, guid, self.property_path });

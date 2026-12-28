@@ -42,11 +42,11 @@ pub fn main(init: std.process.Init) !u8 {
     const user_args = if (args.len > 1) args[1..] else args[0..0];
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), init.io, &stdout_buffer);
+    var stdout_file_writer: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
 
     var stderr_buffer: [4096]u8 = undefined;
-    var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
+    var stderr_file_writer: std.Io.File.Writer = .initStreaming(.stderr(), init.io, &stderr_buffer);
     const stderr = &stderr_file_writer.interface;
 
     const color = std.Io.File.stdout().isTty(init.io) catch false;

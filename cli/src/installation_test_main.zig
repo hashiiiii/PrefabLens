@@ -65,6 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
     const system_exec_path = merge_git.trim(try git.output(&.{"--exec-path"}));
     const clean_path = try cleanPath(git, system_exec_path);
     const ctx: Context = .{ .git = git, .scratch = scratch, .artifacts = artifacts, .clean_path = clean_path };
+    try redirectedOutput(ctx);
     var failures: usize = 0;
     for (setup_cases) |case| {
         if (case.symlinks and builtin.os.tag == .windows) continue;
@@ -138,6 +139,24 @@ const Context = struct {
         return env;
     }
 };
+
+fn redirectedOutput(ctx: Context) !void {
+    const git = try ctx.repo("redirected-output");
+    // Git's shell opens the log once for the whole group. Zig reopens each
+    // redirected handle on Windows, resetting its position.
+    const alias =
+        \\alias.redirect-output=!run() {
+        \\    printf 'first line\n'
+        \\    "$1" --version || exit 1
+        \\    "$1" --not-an-option
+        \\} >output.log 2>&1; run
+    ;
+    const result = try git.run(&.{ "-c", alias, "redirect-output", ctx.artifacts[0] });
+    try t.expectCode(result, 2, "redirect CLI output");
+    const bytes = try read(git, "output.log");
+    try t.require(std.mem.startsWith(u8, bytes, "first line\nprefablens "), "Redirected CLI output overwrote the previous line.");
+    try t.require(std.mem.endsWith(u8, bytes, "\nerror: unknown flag (see --help)\n"), "The redirected error did not follow the version.");
+}
 
 fn cleanPath(git: Git, exec_path: []const u8) ![]const u8 {
     var clean: std.ArrayList(u8) = .empty;

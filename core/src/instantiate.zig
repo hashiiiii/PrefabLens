@@ -65,10 +65,9 @@ pub fn expand(arena: std.mem.Allocator, res: *model.DiffResult, fd: diffmod.Flat
     for (res.unresolved_guids) |g| try ctx.guids.put(arena, g, {});
 
     var docs = std.AutoHashMap(i64, *model.Document).init(arena);
-    // Raw docs of sole-status instances (for reading m_Modifications). added exists only
-    // on after, removed only on before, so inserting both lets either side be looked up.
-    for (fd.before) |*d| try docs.put(d.file_id, d);
-    for (fd.after) |*d| try docs.put(d.file_id, d);
+    // A stripped placeholder must not replace the removed instance's modifications.
+    for (fd.before) |*d| if (!d.stripped) try docs.put(d.file_id, d);
+    for (fd.after) |*d| if (!d.stripped) try docs.put(d.file_id, d);
 
     for (res.roots) |*node| try expandNode(&ctx, node, &docs, 0);
 

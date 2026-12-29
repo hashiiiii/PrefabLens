@@ -7,6 +7,23 @@ namespace PrefabLens
     /// </summary>
     public static class ValueFormat
     {
+        public static string Format(Value v, DiffModel m, Value other)
+        {
+            var label = Format(v, m);
+            if (v?.IsRef != true || other?.IsRef != true || v.RefGuid != other.RefGuid)
+                return label;
+            // Several sprites can resolve to the same texture path.
+            if (
+                v.RefGuid != null
+                && v.RefFileId != other.RefFileId
+                && (m.Resolved.ContainsKey(v.RefGuid) || BuiltinRefs.Name(v.RefGuid, v.RefFileId) == null)
+            )
+                label += " #" + v.RefFileId;
+            if (v.RefType != other.RefType)
+                label += " (type " + (v.RefType ?? "—") + ")";
+            return label;
+        }
+
         public static string Format(Value v, DiffModel m)
         {
             if (v == null || v.IsNull)

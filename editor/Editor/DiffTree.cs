@@ -167,8 +167,8 @@ namespace PrefabLens
                 return new Row(status).Add(label, Palette.Muted);
 
             var row = new Row(status, RowKind.Field).Add(label + " ", Palette.Muted);
-            var b = ValueFormat.Format(before, m);
-            var a = ValueFormat.Format(after, m);
+            var b = ValueFormat.Format(before, m, after);
+            var a = ValueFormat.Format(after, m, before);
             if (status == DiffStatus.Modified)
                 row.Add(b, Palette.Removed).Add(" → ", Palette.Muted).Add(a, Palette.Added);
             else if (status == DiffStatus.Removed)

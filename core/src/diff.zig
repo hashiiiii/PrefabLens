@@ -483,10 +483,16 @@ fn editorClassName(doc: *const model.Document) ?[]const u8 {
 }
 
 // Drop Inspector-hidden entries from the raw field diff and replace path with the display name.
-fn presentFields(arena: std.mem.Allocator, raw: []FieldDiff) ![]FieldDiff {
+fn presentFields(arena: std.mem.Allocator, raw: []FieldDiff, matched: bool) ![]FieldDiff {
     var kept: usize = 0;
     for (raw) |f| {
-        if (inspector.isHidden(f.path)) continue;
+        if (inspector.isHidden(f.path)) {
+            // An absent owner and fileID 0 both mean the component is unattached.
+            if (!matched or !std.mem.eql(u8, f.path, "m_GameObject")) continue;
+            const from = if (Node.asRef(f.before)) |r| r.file_id else 0;
+            const to = if (Node.asRef(f.after)) |r| r.file_id else 0;
+            if (from == to) continue;
+        }
         raw[kept] = f;
         raw[kept].path = try inspector.displayPath(arena, f.path);
         kept += 1;
@@ -498,6 +504,24 @@ fn resolvedTypeName(doc: *const model.Document) []const u8 {
     if (classid.typeName(doc.class_id)) |n| return n;
     // Unknown classID falls back to the document's own top-level key.
     return doc.type_name;
+}
+
+fn typeChange(arena: std.mem.Allocator, before: *const model.Document, after: *const model.Document) !?FieldDiff {
+    const from = resolvedTypeName(before);
+    const to = resolvedTypeName(after);
+    const same_name = std.mem.eql(u8, from, to);
+    if (same_name and before.class_id == after.class_id) return null;
+    // Unknown classes can use the same top-level key for different class IDs.
+    const values = try arena.alloc(Node, 2);
+    values[0] = .{ .scalar = if (same_name) try std.fmt.allocPrint(arena, "{s} (#{d})", .{ from, before.class_id }) else from };
+    values[1] = .{ .scalar = if (same_name) try std.fmt.allocPrint(arena, "{s} (#{d})", .{ to, after.class_id }) else to };
+    return .{ .path = "Unity Type", .status = .modified, .before = &values[0], .after = &values[1] };
+}
+
+// Stripped documents bridge references to a prefab, but have no component data of their own.
+fn concrete(doc: ?*model.Document) ?*model.Document {
+    const value = doc orelse return null;
+    return if (value.stripped) null else value;
 }
 
 pub fn compute(arena: std.mem.Allocator, before_src: []const u8, after_src: []const u8) !FlatDiff {
@@ -524,13 +548,13 @@ pub fn computeParsed(arena: std.mem.Allocator, before: []model.Document, after: 
     for (after) |*ad| {
         if (ad.stripped) continue;
         try collectGuids(arena, &guids, ad.body);
-        const bd = before_idx.get(ad.file_id);
+        const bd = concrete(before_idx.get(ad.file_id));
         if (bd) |b| try collectGuids(arena, &guids, b.body);
         try docs.append(arena, try diffDocument(arena, bd, ad));
     }
     for (before) |*bd| {
         if (bd.stripped) continue;
-        if (after_idx.contains(bd.file_id)) continue;
+        if (concrete(after_idx.get(bd.file_id)) != null) continue;
         try collectGuids(arena, &guids, bd.body);
         try docs.append(arena, try diffDocument(arena, bd, null));
     }
@@ -556,20 +580,28 @@ fn diffDocument(arena: std.mem.Allocator, before: ?*const model.Document, after:
         .status = status,
         .fields = &.{},
     } };
+    const change = if (status == .unchanged) try typeChange(arena, before.?, doc) else null;
     if (doc.class_id == 1001) {
         result.overrides = if (status == .unchanged)
             try diff_overrides.diffOverrides(arena, before.?, after.?)
         else
             try diff_overrides.soleInstanceOverrides(arena, doc, status);
+        if (change) |field| {
+            const rows = try arena.alloc(model.OverrideDiff, result.overrides.len + 1);
+            rows[0] = .{ .group = "Hierarchy", .label = field.path, .status = field.status, .before = field.before, .after = field.after };
+            @memcpy(rows[1..], result.overrides);
+            result.overrides = rows;
+        }
         if (status == .unchanged and result.overrides.len != 0) result.component.status = .modified;
     } else {
         var raw: std.ArrayList(FieldDiff) = .empty;
         if (status == .unchanged) {
+            if (change) |field| try raw.append(arena, field);
             try diffNode(arena, &raw, "", before.?.body, after.?.body);
         } else {
             for (doc.body.map) |entry| try flattenSubtree(arena, &raw, entry.key, entry.value, status);
         }
-        result.component.fields = try presentFields(arena, raw.items);
+        result.component.fields = try presentFields(arena, raw.items, status == .unchanged);
         if (status == .unchanged and result.component.fields.len != 0) result.component.status = .modified;
     }
     return result;

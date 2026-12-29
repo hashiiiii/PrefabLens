@@ -84,6 +84,29 @@ namespace PrefabLens.Tests
         }
 
         [Test]
+        public void SharedAssetLabelsPreserveFileIdsAndReferenceTypes()
+        {
+            // A resolved texture path alone cannot identify a sprite within it.
+            const string json =
+                @"{
+                ""resolved"":{""abc"":""Icons.png""},
+                ""loose"":[{""typeName"":""MonoBehaviour"",""status"":""modified"",""fields"":[
+                    {""path"":""Icon"",""status"":""modified"",
+                     ""before"":{""ref"":{""fileId"":""-9007199254740993"",""guid"":""abc"",""type"":3}},
+                     ""after"":{""ref"":{""fileId"":""9007199254740993"",""guid"":""abc"",""type"":3}}},
+                    {""path"":""Mask"",""status"":""modified"",
+                     ""before"":{""ref"":{""fileId"":""5"",""guid"":""ghi"",""type"":2}},
+                     ""after"":{""ref"":{""fileId"":""5"",""guid"":""ghi"",""type"":3}}}
+                ]}]
+            }";
+            var fields = Build(json)[0].Children[0].Children;
+            AssertSpan(fields[0].Row.Spans[1], "Icons.png #-9007199254740993", Palette.Removed);
+            AssertSpan(fields[0].Row.Spans[3], "Icons.png #9007199254740993", Palette.Added);
+            AssertSpan(fields[1].Row.Spans[1], "guid:ghi (type 2)", Palette.Removed);
+            AssertSpan(fields[1].Row.Spans[3], "guid:ghi (type 3)", Palette.Added);
+        }
+
+        [Test]
         public void SingleSidedFieldsShowOnlyTheExistingValue()
         {
             // removed -> before only (red); added -> after only (green);

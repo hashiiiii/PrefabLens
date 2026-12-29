@@ -76,6 +76,9 @@ test "html: ref guid with markup is escaped" {
     const html = try renderToString(arena, &.{.{ .path = null, .res = res }}, null);
     try testing.expect(std.mem.indexOf(u8, html, "<img") == null);
     try testing.expect(std.mem.indexOf(u8, html, "&lt;img") != null);
+    // Escaping the shared GUID must not hide the change of object within it.
+    try testing.expect(std.mem.indexOf(u8, html, "&gt; #2</span>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "&gt; #3</span>") != null);
 }
 
 test "html: file sections wrap per-path reports; empty diff notes no changes" {
@@ -333,19 +336,19 @@ fn renderField(
         switch (status) {
             .modified => {
                 try w.writeAll("<span class=\"pl-before\">");
-                try writeValue(w, before, resolved);
+                try writeValue(w, before, after, resolved);
                 try w.writeAll("</span><span class=\"pl-arrow\">→</span><span class=\"pl-after\">");
-                try writeValue(w, after, resolved);
+                try writeValue(w, after, before, resolved);
                 try w.writeAll("</span>");
             },
             .added => {
                 try w.writeAll("<span class=\"pl-after\">");
-                try writeValue(w, after, resolved);
+                try writeValue(w, after, null, resolved);
                 try w.writeAll("</span>");
             },
             .removed => {
                 try w.writeAll("<span class=\"pl-before\">");
-                try writeValue(w, before, resolved);
+                try writeValue(w, before, null, resolved);
                 try w.writeAll("</span>");
             },
             .unchanged => {},
@@ -356,7 +359,7 @@ fn renderField(
 
 // Match the extension's formatValue: "—" for null, None for {fileID: 0}, and #fileID for other local references.
 // External references show a resolved path, built-in name, or raw guid: value.
-fn writeValue(w: *std.Io.Writer, node: ?*const model.Node, resolved: ?*const core.json.Resolver) !void {
+fn writeValue(w: *std.Io.Writer, node: ?*const model.Node, other: ?*const model.Node, resolved: ?*const core.json.Resolver) !void {
     const n = node orelse {
         try w.writeAll("—");
         return;
@@ -380,6 +383,7 @@ fn writeValue(w: *std.Io.Writer, node: ?*const model.Node, resolved: ?*const cor
         .map => try w.writeAll("{...}"),
         .seq => try w.writeAll("[...]"),
     }
+    try display.writeRefDetail(w, n, other, resolved);
 }
 
 fn writeEscaped(w: *std.Io.Writer, s: []const u8) !void {

@@ -18,6 +18,7 @@ namespace PrefabLens
     {
         public string Scalar; // only when scalar
         public string RefFileId; // only when ref
+        public string RefType;
         public string RefGuid; // only when ref and an external reference
         public bool IsRef;
         public bool IsNull;
@@ -194,6 +195,7 @@ namespace PrefabLens
                     IsRef = true,
                     RefFileId = Str(r, "fileId") ?? "0",
                     RefGuid = Str(r, "guid"),
+                    RefType = Val(r, "type") is object type ? ScalarString(type) : null,
                 };
             return new Value { Scalar = ScalarString(t) };
         }

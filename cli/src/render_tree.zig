@@ -331,12 +331,12 @@ fn renderFieldRow(
     // pl-before/pl-arrow/pl-after spans: before red, arrow dim, after green.
     switch (status) {
         .modified => {
-            try paintValue(w, color, Color.red, before, resolved);
+            try paintValue(w, color, Color.red, before, after, resolved);
             try paint(w, color, Color.dim, " → ");
-            try paintValue(w, color, Color.green, after, resolved);
+            try paintValue(w, color, Color.green, after, before, resolved);
         },
-        .added => try paintValue(w, color, Color.green, after, resolved),
-        .removed => try paintValue(w, color, Color.red, before, resolved),
+        .added => try paintValue(w, color, Color.green, after, null, resolved),
+        .removed => try paintValue(w, color, Color.red, before, null, resolved),
         .unchanged => {},
     }
     try w.writeByte('\n');
@@ -347,14 +347,15 @@ fn paintValue(
     color: bool,
     code: []const u8,
     node: ?*const model.Node,
+    other: ?*const model.Node,
     resolved: ?*const core.json.Resolver,
 ) !void {
     if (color) try w.writeAll(code);
-    try writeValueText(w, node, resolved);
+    try writeValueText(w, node, other, resolved);
     if (color) try w.writeAll(Color.reset);
 }
 
-fn writeValueText(w: *std.Io.Writer, node: ?*const model.Node, resolved: ?*const core.json.Resolver) !void {
+fn writeValueText(w: *std.Io.Writer, node: ?*const model.Node, other: ?*const model.Node, resolved: ?*const core.json.Resolver) !void {
     const n = node orelse {
         try w.writeAll("—");
         return;
@@ -374,4 +375,29 @@ fn writeValueText(w: *std.Io.Writer, node: ?*const model.Node, resolved: ?*const
         .map => try w.writeAll("{...}"),
         .seq => try w.writeAll("[...]"),
     }
+    try display.writeRefDetail(w, n, other, resolved);
+}
+
+test "render: a shared asset path distinguishes changed file IDs and reference types" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Different sprites in a texture share the path even after GUID resolution.
+    const res = try core.diffBytes(arena,
+        \\--- !u!114 &1
+        \\MonoBehaviour:
+        \\  icon: {fileID: -9007199254740993, guid: abc, type: 3}
+        \\  mask: {fileID: 5, guid: abc, type: 2}
+    ,
+        \\--- !u!114 &1
+        \\MonoBehaviour:
+        \\  icon: {fileID: 9007199254740993, guid: abc, type: 3}
+        \\  mask: {fileID: 5, guid: abc, type: 3}
+    );
+    var paths = core.json.Resolver.init(arena);
+    try paths.put("abc", "Icons.png");
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try render(arena, &out.writer, res, &paths, false);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "Icons.png #-9007199254740993 → Icons.png #9007199254740993") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "Icons.png (type 2) → Icons.png (type 3)") != null);
 }

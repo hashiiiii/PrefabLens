@@ -51,6 +51,20 @@ pub fn refDisplay(r: model.Ref, resolved: ?*const core.json.Resolver) RefDisplay
     return .{ .file_id = r.file_id };
 }
 
+// A GUID identifies a file, not the individual sprites or meshes inside it.
+// Only numeric details are written here, so HTML and text can share this suffix.
+pub fn writeRefDetail(w: *std.Io.Writer, node: *const model.Node, other: ?*const model.Node, resolved: ?*const core.json.Resolver) !void {
+    const a = model.Node.asRef(node) orelse return;
+    const b = model.Node.asRef(other) orelse return;
+    if (a.guid) |guid| {
+        if (!std.mem.eql(u8, guid, b.guid orelse return)) return;
+        if (a.file_id != b.file_id and refDisplay(a, resolved) != .builtin) try w.print(" #{d}", .{a.file_id});
+    } else if (b.guid != null) return;
+    if (a.type_id != b.type_id) {
+        if (a.type_id) |id| try w.print(" (type {d})", .{id}) else try w.writeAll(" (type —)");
+    }
+}
+
 /// The tree and HTML reports show only the pruned tree. In particular, an
 /// unchanged script elsewhere on the same GameObject never gets a heading.
 pub fn reportGuids(arena: std.mem.Allocator, res: model.DiffResult) ![][]const u8 {

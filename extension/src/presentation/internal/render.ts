@@ -308,12 +308,12 @@ function fieldRow(label: string, status: Status, before: FieldValue, after: Fiel
   // A structure summary row (before=after=null) has the count in its label and no value.
   if (before === null && after === null) return row;
   if (status === "modified") {
-    row.append(valueSpan("pl-before", before, diff));
+    row.append(valueSpan("pl-before", before, diff, after));
     const arrow = document.createElement("span");
     arrow.className = "pl-arrow";
     arrow.textContent = "→";
     row.append(arrow);
-    row.append(valueSpan("pl-after", after, diff));
+    row.append(valueSpan("pl-after", after, diff, before));
   } else if (status === "added") {
     row.append(valueSpan("pl-after", after, diff));
   } else if (status === "removed") {
@@ -329,10 +329,23 @@ function openDetails(kind: string, status: Status): HTMLDetailsElement {
   return details;
 }
 
-function valueSpan(className: string, value: FieldValue, diff: DiffV2): HTMLElement {
+function valueSpan(className: string, value: FieldValue, diff: DiffV2, other: FieldValue = null): HTMLElement {
   const span = document.createElement("span");
   span.className = className;
-  span.textContent = formatValue(value, diff);
+  let label = formatValue(value, diff);
+  // The path identifies the texture, not the sprite within it. Keep IDs as strings.
+  if (isRefValue(value) && isRefValue(other) && value.ref.guid === other.ref.guid) {
+    const { guid, fileId, type } = value.ref;
+    if (
+      guid !== null &&
+      fileId !== other.ref.fileId &&
+      (diff.resolved?.[guid] !== undefined || builtinName(guid, fileId) === null)
+    ) {
+      label += ` #${fileId}`;
+    }
+    if (type !== other.ref.type) label += ` (type ${type ?? "—"})`;
+  }
+  span.textContent = label;
   return span;
 }
 

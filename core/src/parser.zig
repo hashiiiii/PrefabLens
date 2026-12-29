@@ -620,7 +620,7 @@ fn tokenize(arena: std.mem.Allocator, source_bytes: []const u8, join_folded_line
         if (join_folded_lines and lines.items.len > 0 and shouldContinueLine(lines.getLast(), indent)) {
             const prev = &lines.items[lines.items.len - 1];
             if (folded_text.items.len == 0) try folded_text.appendSlice(arena, prev.text);
-            if (blank_lines == 0) try folded_text.append(arena, ' ') else try folded_text.appendNTimes(arena, '\n', blank_lines);
+            try foldBreak(arena, &folded_text, blank_lines);
             try folded_text.appendSlice(arena, raw_content);
             // The opening quote may be on an earlier physical line.
             folded_text.items.len = withoutComment(folded_text.items).len;
@@ -659,9 +659,29 @@ fn shouldContinueLine(prev: Line, indent: usize) bool {
     return kv.has_colon and kv.value.len > 0;
 }
 
+fn foldBreak(arena: std.mem.Allocator, text: *std.ArrayList(u8), blank_lines: usize) !void {
+    const trimmed = std.mem.trimEnd(u8, text.items, " \t");
+    const slashes = trimmed.len - std.mem.trimEnd(u8, trimmed, "\\").len;
+    const unpaired = slashes % 2 == 1;
+    const double_quoted = (unpaired or blank_lines != 0) and scanLine(text.items).quote == '"';
+    const escaped = double_quoted and unpaired and trimmed.len == text.items.len;
+    // An escape can protect the first trailing space instead of the line break.
+    text.items.len = if (escaped) trimmed.len - 1 else if (double_quoted and unpaired) trimmed.len + 1 else trimmed.len;
+    if (blank_lines == 0) {
+        if (!escaped) try text.append(arena, ' ');
+    } else if (double_quoted) {
+        // The decoder expects escapes, not raw newlines, inside double quotes.
+        for (0..blank_lines) |_| try text.appendSlice(arena, "\\n");
+    } else try text.appendNTimes(arena, '\n', blank_lines);
+}
+
 fn withoutComment(line: []const u8) []const u8 {
     // Most Unity YAML lines have no comment marker and need no quote-state scan.
     if (std.mem.indexOfScalar(u8, line, '#') == null) return line;
+    return scanLine(line).content;
+}
+
+fn scanLine(line: []const u8) struct { content: []const u8, quote: ?u8 } {
     var quote: ?u8 = null;
     var scalar_start = true;
     var flow_depth: usize = 0;
@@ -679,7 +699,7 @@ fn withoutComment(line: []const u8) []const u8 {
             continue;
         }
         if (ch == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1])))
-            return std.mem.trimEnd(u8, line[0..i], " \t");
+            return .{ .content = std.mem.trimEnd(u8, line[0..i], " \t"), .quote = null };
         if ((ch == '\'' or ch == '"') and scalar_start) {
             quote = ch;
             scalar_start = false;
@@ -697,7 +717,7 @@ fn withoutComment(line: []const u8) []const u8 {
             scalar_start = true;
         } else if (!std.ascii.isWhitespace(ch)) scalar_start = false;
     }
-    return line;
+    return .{ .content = line, .quote = quote };
 }
 
 fn validText(bytes: []const u8) bool {
@@ -1456,4 +1476,36 @@ test "a flow sequence inside a list keeps its reference items" {
     const row = doc.body.get("rows").?.seq[0];
     try testing.expect(row.* == .seq);
     try testing.expectEqual(3, row.seq[0].ref.file_id);
+}
+
+test "parse: escaped line breaks join double-quoted strings without adding a space" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    // Backslash pairs represent literal text. Only an unpaired backslash in
+    // double quotes escapes the line break, not any following blank lines.
+    const doc = try parseOne(arena_state.allocator(),
+        \\--- !u!114 &1
+        \\MonoBehaviour:
+        \\  label: "Hel\
+        \\    lo"
+        \\  items:
+        \\  - "a\\
+        \\    b"
+        \\  - "a\\\
+        \\    b"
+        \\  - 'a\
+        \\    b'
+        \\  - "a\
+        \\
+        \\    #b"
+        \\  - next
+    );
+    try testing.expectEqualStrings("Hello", doc.body.get("label").?.scalar);
+    const items = doc.body.get("items").?.seq;
+    try testing.expectEqual(5, items.len);
+    try testing.expectEqualStrings("a\\ b", items[0].scalar);
+    try testing.expectEqualStrings("a\\b", items[1].scalar);
+    try testing.expectEqualStrings("a\\ b", items[2].scalar);
+    try testing.expectEqualStrings("a\n#b", items[3].scalar);
+    try testing.expectEqualStrings("next", items[4].scalar);
 }

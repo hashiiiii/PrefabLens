@@ -13,10 +13,11 @@ function freshRoot(): ShadowRoot {
 }
 
 test.describe("render", () => {
-  test("formats local, null, built-in, and unresolved references", () => {
+  test("distinguishes local, null, built-in, unresolved, and shared asset references", () => {
     const refs: DiffV2 = {
       ...emptyDiff(),
       unresolvedGuids: ["ghi"],
+      resolved: { abc: "Icons.png" },
       roots: [],
       loose: [
         {
@@ -33,6 +34,19 @@ test.describe("render", () => {
               status: "modified",
               before: { ref: { fileId: "100", guid: null, type: null } },
               after: { ref: { fileId: "0", guid: null, type: null } },
+            },
+            // File IDs can exceed the range of exact JavaScript integers.
+            {
+              path: "Icon",
+              status: "modified",
+              before: { ref: { fileId: "-9007199254740993", guid: "abc", type: 3 } },
+              after: { ref: { fileId: "9007199254740993", guid: "abc", type: 3 } },
+            },
+            {
+              path: "Mask",
+              status: "modified",
+              before: { ref: { fileId: "5", guid: "ghi", type: 2 } },
+              after: { ref: { fileId: "5", guid: "ghi", type: 3 } },
             },
             {
               path: "Asset",
@@ -52,6 +66,8 @@ test.describe("render", () => {
     expect(text).toContain("Cube (built-in)");
     expect(text).toContain("guid:ghi");
     expect(text).not.toContain("#0");
+    expect(text).toContain("Icons.png #-9007199254740993→Icons.png #9007199254740993");
+    expect(text).toContain("guid:ghi (type 2)→guid:ghi (type 3)");
   });
 
   test("renders repository strings as text", () => {
